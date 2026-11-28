@@ -2360,6 +2360,7 @@ static BOOL gMarkRed = YES, gPainted = NO;
 static int gRedShown = 0, gRedSeen = 0, gRedTotal = 0;   // per last scan / per last scan / ever
 static volatile int gDelVer = 0;
 static NSMutableArray<NSString *> *gScreenSample;
+static NSMutableArray<NSString *> *gDelHitClasses; // persistent: classes of views whose text matched a deleted message (so the diag shows the in-conversation bubble class even after leaving it)
 static NSString *RYDelFile(void) { return [RYDir(@"data") stringByAppendingPathComponent:@"deleted.json"]; }
 // same text, ignoring invisible characters, attachment placeholders and different whitespace
 static NSString *RYNorm(NSString *s) {
@@ -2388,7 +2389,7 @@ static BOOL RYAddDeletedInternal(NSString *raw) {
     return added;
 }
 static void RYLoadDeleted(void) {
-    gDelList = [NSMutableArray new]; gDelNormList = [NSMutableArray new]; gDelNorm = [NSMutableSet new]; gScreenSample = [NSMutableArray new];
+    gDelList = [NSMutableArray new]; gDelNormList = [NSMutableArray new]; gDelNorm = [NSMutableSet new]; gScreenSample = [NSMutableArray new]; gDelHitClasses = [NSMutableArray new];
     NSData *j = [NSData dataWithContentsOfFile:RYDelFile()]; NSArray *a = j ? [NSJSONSerialization JSONObjectWithData:j options:0 error:nil] : nil;
     if ([a isKindOfClass:NSArray.class]) for (id x in a) if ([x isKindOfClass:NSString.class]) RYAddDeletedInternal(x);
 }
@@ -2467,6 +2468,10 @@ static void RYMarkView(UIView *v) {
         // custom chat labels (e.g. SharedModule.RaveShadowedLabel) draw their text with .textColor and ignore the
         // attributedText foreground, so always set textColor too — this is what actually turns the visible text red.
         RYSetColor(v, red);
+        if (gDelHitClasses) { // record the class (+ whether the color actually took) so the diag reveals the in-conversation bubble type
+            NSString *rec = [NSString stringWithFormat:@"%@ red=%d sel=%d", NSStringFromClass(v.class), RYIsRed(RYEffColor(v)), (int)([v isKindOfClass:UITextView.class] ? ((UITextView *)v).isSelectable : 0)];
+            if (![gDelHitClasses containsObject:rec]) { if (gDelHitClasses.count >= 12) [gDelHitClasses removeObjectAtIndex:0]; [gDelHitClasses addObject:rec]; }
+        }
         // marker 2: a red tint behind the text (visible even if the text drawing ignores colours)
         UIColor *tint = [red colorWithAlphaComponent:0.22];
         if (![v.backgroundColor isEqual:tint]) v.backgroundColor = tint;
@@ -2531,6 +2536,9 @@ static NSString *RYDelDiag(void) {
     [o appendString:@"-- last captured deleted texts --\n"];
     if (!dl.count) [o appendString:@"  (none captured)\n"];
     for (NSUInteger i = dl.count > 6 ? dl.count - 6 : 0; i < dl.count; i++) [o appendFormat:@"  %@\n", RYClip(dl[i], 48)];
+    [o appendString:@"-- classes of deleted labels hit (persists across screens) --\n"];
+    if (!gDelHitClasses.count) [o appendString:@"  (none hit yet — scroll the deleted message into view)\n"];
+    for (NSString *s in gDelHitClasses) [o appendFormat:@"  %@\n", s];
     [o appendString:@"-- on-screen text views (last scan; * = matched) --\n"];
     if (!gScreenSample.count) [o appendString:@"  (no text views seen — open a room/chat first)\n"];
     for (NSString *s in gScreenSample) [o appendFormat:@"  %@\n", s];
