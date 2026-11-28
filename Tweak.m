@@ -2426,6 +2426,14 @@ static UIColor *RYEffColor(UIView *v) {
 }
 static void RYSetColor(UIView *v, UIColor *c) { if ([v isKindOfClass:UILabel.class]) ((UILabel *)v).textColor = c; else ((UITextView *)v).textColor = c; }
 static void RYSetAttr(UIView *v, NSAttributedString *a) { if ([v isKindOfClass:UILabel.class]) ((UILabel *)v).attributedText = a; else ((UITextView *)v).attributedText = a; }
+// our visible "deleted" marker appended to a deleted message's text (a label's .text mirrors its attributedText,
+// so putting it in the attributed string makes it show even on custom labels that ignore our colour)
+static NSString *RYDelMark(void) { return RYAr() ? @"  🗑️ محذوف" : @"  🗑️ deleted"; }
+static NSString *RYStripMark(NSString *s) {
+    if (!s.length) return s ?: @"";
+    NSRange r = [s rangeOfString:@"🗑"]; if (r.location == NSNotFound) return s;
+    return [[s substringToIndex:r.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
 static void RYMarkView(UIView *v) {
     BOOL isL = [v isKindOfClass:UILabel.class], isT = [v isKindOfClass:UITextView.class];
     if (!isL && !isT) return;
@@ -2439,58 +2447,54 @@ static void RYMarkView(UIView *v) {
     BOOL customLabel = (isL || isT) && ![vcls isEqualToString:@"UILabel"] && ![vcls isEqualToString:@"UITextView"] && ![vcls isEqualToString:@"UITextFieldLabel"];
     BOOL chatView = [vcls containsString:@"NonSelectable"] || customLabel;
     NSDictionary *orig = objc_getAssociatedObject(v, kRYOrig);
+    UIColor *red = RYRedColor();
+    NSString *base = RYStripMark(raw);          // the message text without our appended marker
+    BOOL hasMark = base.length != raw.length;   // our marker is currently on this view
     BOOL del = NO;
-    if (gMarkRed && raw.length >= 1 && (chatView || raw.length >= 6)) {
+    if (gMarkRed && base.length >= 1 && (chatView || base.length >= 6)) {
         NSArray *memo = objc_getAssociatedObject(v, kRYMemo);
-        if (memo && [memo[0] isEqualToString:raw] && [memo[1] intValue] == gDelVer) del = [memo[2] boolValue];
-        else { del = RYIsDeletedText(raw); objc_setAssociatedObject(v, kRYMemo, @[raw, @(gDelVer), @(del)], OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+        if (memo && [memo[0] isEqualToString:base] && [memo[1] intValue] == gDelVer) del = [memo[2] boolValue];
+        else { del = RYIsDeletedText(base); objc_setAssociatedObject(v, kRYMemo, @[base, @(gDelVer), @(del)], OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     }
-    if (v.window && !v.hidden && raw.length >= 1) { // what the scan saw, for the diagnostic report
+    if (v.window && !v.hidden && base.length >= 1) {
         gRedSeen++;
         if (gScreenSample.count >= 10) [gScreenSample removeObjectAtIndex:0];
-        [gScreenSample addObject:[NSString stringWithFormat:@"%@%@<%@>", del ? @"*" : @"", RYClip(raw, 24), chatView ? @"chat" : @"other"]];
+        [gScreenSample addObject:[NSString stringWithFormat:@"%@%@<%@>", del ? @"*" : @"", RYClip(base, 24), chatView ? @"chat" : @"other"]];
     }
-    UIColor *red = RYRedColor();
+    NSString *mark = RYDelMark();
     if (del) {
         if (!orig) {
             NSAttributedString *a = RYAttr(v);
-            orig = @{@"c": RYEffColor(v) ?: UIColor.whiteColor, @"a": a.length ? [a copy] : (id)NSNull.null, @"s": raw,
+            orig = @{@"c": RYEffColor(v) ?: UIColor.whiteColor, @"a": a.length ? [a copy] : (id)NSNull.null, @"s": base,
                      @"bg": v.backgroundColor ?: (id)NSNull.null, @"r": @(v.layer.cornerRadius)};
             objc_setAssociatedObject(v, kRYOrig, orig, OBJC_ASSOCIATION_RETAIN_NONATOMIC); gRedTotal++;
         }
-        // marker 1: red + struck-through text
-        NSAttributedString *cur = RYAttr(v);
-        BOOL marked = cur.length && [cur attribute:NSStrikethroughStyleAttributeName atIndex:0 effectiveRange:NULL] && RYIsRed(RYEffColor(v));
-        if (!marked) {
-            if (cur.length) {
-                NSMutableAttributedString *m = [cur mutableCopy]; NSRange all = NSMakeRange(0, m.length);
+        if (!hasMark) { // append "🗑️ محذوف" to the text itself (shows even when the label ignores our colour), red + strikethrough on the message
+            UIFont *f = (isL ? ((UILabel *)v).font : ((UITextView *)v).font) ?: [UIFont systemFontOfSize:15];
+            NSAttributedString *oa = orig[@"a"]; NSMutableAttributedString *m;
+            if ([oa isKindOfClass:NSAttributedString.class] && oa.length) {
+                m = [oa mutableCopy]; NSRange all = NSMakeRange(0, m.length);
                 [m addAttribute:NSForegroundColorAttributeName value:red range:all];
                 [m addAttribute:NSStrikethroughStyleAttributeName value:@(NSUnderlineStyleSingle) range:all];
                 [m addAttribute:NSStrikethroughColorAttributeName value:red range:all];
-                RYSetAttr(v, m);
+            } else {
+                m = [[NSMutableAttributedString alloc] initWithString:base attributes:@{NSForegroundColorAttributeName: red, NSStrikethroughStyleAttributeName: @(NSUnderlineStyleSingle), NSStrikethroughColorAttributeName: red, NSFontAttributeName: f}];
             }
+            [m appendAttributedString:[[NSAttributedString alloc] initWithString:mark attributes:@{NSForegroundColorAttributeName: red, NSFontAttributeName: f}]];
+            RYSetAttr(v, m);
         }
-        // custom chat labels (e.g. SharedModule.RaveShadowedLabel) draw their text with .textColor and ignore the
-        // attributedText foreground, so always set textColor too — this is what actually turns the visible text red.
         RYSetColor(v, red);
-        // marker 2: a red tint behind the text (visible even if the text drawing ignores colours)
-        UIColor *tint = [red colorWithAlphaComponent:0.22];
+        UIColor *tint = [red colorWithAlphaComponent:0.18];
         if (![v.backgroundColor isEqual:tint]) v.backgroundColor = tint;
         if (v.layer.cornerRadius < 6) v.layer.cornerRadius = 6;
         gRedShown++; gPainted = YES;
     } else if (orig) {
         UIColor *oc = orig[@"c"]; id oa = orig[@"a"], bg = orig[@"bg"];
-        RYSetColor(v, oc ?: UIColor.whiteColor);          // undo the textColor we forced red
-        if ([orig[@"s"] isEqualToString:raw]) {          // same text: put the look back (switch turned off, list cleared)
-            if ([oa isKindOfClass:NSAttributedString.class]) RYSetAttr(v, oa); else RYSetColor(v, oc);
-        } else {                                          // the app reused this view for another message: take our marks off
-            NSAttributedString *cur = RYAttr(v);
-            if (cur.length && [cur attribute:NSStrikethroughStyleAttributeName atIndex:0 effectiveRange:NULL]) {
-                NSMutableAttributedString *m = [cur mutableCopy]; NSRange all = NSMakeRange(0, m.length);
-                [m removeAttribute:NSStrikethroughStyleAttributeName range:all]; [m removeAttribute:NSStrikethroughColorAttributeName range:all];
-                [m addAttribute:NSForegroundColorAttributeName value:oc range:all]; RYSetAttr(v, m);
-            } else if (RYIsRed(RYEffColor(v))) RYSetColor(v, oc);
+        if (hasMark || [orig[@"s"] isEqualToString:base]) { // strip our marker / restore the original look
+            if ([oa isKindOfClass:NSAttributedString.class]) RYSetAttr(v, oa);
+            else if (isL) ((UILabel *)v).text = base; else ((UITextView *)v).text = base;
         }
+        RYSetColor(v, oc ?: UIColor.whiteColor);
         v.backgroundColor = [bg isKindOfClass:UIColor.class] ? bg : nil; v.layer.cornerRadius = [orig[@"r"] doubleValue];
         objc_setAssociatedObject(v, kRYOrig, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
