@@ -3033,8 +3033,10 @@ static void RYRowDump(UIView *cell) {
     UIViewController *root = [UIViewController new]; root.view.backgroundColor = UIColor.clearColor; self.win.rootViewController = root; self.win.hidden = NO;
 
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom]; b.frame = CGRectMake(0, 0, 52, 52); b.layer.cornerRadius = 26;
-    b.backgroundColor = RYAccent(); b.tintColor = UIColor.whiteColor; b.layer.shadowOpacity = 0.4; b.layer.shadowRadius = 6; b.layer.shadowOffset = CGSizeMake(0, 3);
-    [b setImage:[UIImage systemImageNamed:@"slider.horizontal.3"] forState:UIControlStateNormal];
+    b.backgroundColor = RYAccent(); b.tintColor = UIColor.whiteColor; b.layer.shadowColor = RYAccent().CGColor; b.layer.shadowOpacity = 0.55; b.layer.shadowRadius = 10; b.layer.shadowOffset = CGSizeMake(0, 3); b.clipsToBounds = NO;
+    // 8ubah branded launcher: the "8" mark with a small crown above it, instead of the plain three-lines icon
+    UILabel *mk = RYLabel(@"8", 26, UIFontWeightHeavy, UIColor.whiteColor); mk.textAlignment = NSTextAlignmentCenter; mk.frame = b.bounds; mk.userInteractionEnabled = NO; mk.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight; [b addSubview:mk];
+    UIImageView *crown = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"crown.fill"]]; crown.tintColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.33 alpha:1.0]; crown.contentMode = UIViewContentModeScaleAspectFit; crown.frame = CGRectMake(18, -7, 16, 14); crown.userInteractionEnabled = NO; [b addSubview:crown];
     __weak typeof(self) ws = self; [b addAction:[UIAction actionWithHandler:^(UIAction *a) { [ws openPanel]; }] forControlEvents:UIControlEventTouchUpInside];
     [b addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(pan:)]];
     CGSize sz = root.view.bounds.size;
