@@ -329,14 +329,24 @@ static void RYStartEventLog(void) {
         UIApplicationDidReceiveMemoryWarningNotification: @"app: MEMORY WARNING", UIApplicationWillTerminateNotification: @"app: will terminate",
         AVAudioSessionMediaServicesWereResetNotification: @"audio: media services reset", NSProcessInfoPowerStateDidChangeNotification: @"power state changed"};
     for (NSString *n in names) { NSString *msg = names[n]; [nc addObserverForName:n object:nil queue:nil usingBlock:^(NSNotification *x) { RYLog(@"%@", msg); }]; }
+    // media services reset wipes the session — rebuild it
+    [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification object:nil queue:nil usingBlock:^(NSNotification *x) { RYAudioRecover(@"media services reset"); }];
     [nc addObserverForName:AVAudioSessionInterruptionNotification object:nil queue:nil usingBlock:^(NSNotification *x) {
         RYLog(@"audio: interruption type=%@ reason=%@", x.userInfo[AVAudioSessionInterruptionTypeKey], x.userInfo[AVAudioSessionInterruptionReasonKey]);
         if ([x.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] == AVAudioSessionInterruptionTypeEnded) RYAudioRecover(@"interruption ended");
     }];
     [nc addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:nil usingBlock:^(NSNotification *x) {
-        RYLog(@"audio: route change reason=%@", x.userInfo[AVAudioSessionRouteChangeReasonKey]);
+        NSUInteger reason = [x.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
+        RYLog(@"audio: route change reason=%lu", (unsigned long)reason);
         RYNoteRoute();
-        if ([x.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue] == AVAudioSessionRouteChangeReasonCategoryChange) RYAudioRecover(@"category change");
+        // Stepping down from the mic silences the room: Rave reconfigures the session and the output can end
+        // up dead or on the earpiece, but the triggering route change is NOT always a CategoryChange — it can
+        // be Override / RouteConfigurationChange / NoSuitableRouteForCategory. Recover on ANY route change; the
+        // recover is internally throttled (1.5s) and conservative (only re-activates + restores speaker under
+        // the same guard), so it never forces speaker when headphones/BT are connected or mutes anything.
+        if (reason != AVAudioSessionRouteChangeReasonNewDeviceAvailable &&
+            reason != AVAudioSessionRouteChangeReasonOldDeviceUnavailable)
+            RYAudioRecover(@"route change");
     }];
 }
 
