@@ -174,7 +174,7 @@ static UIButton *RYBtn(NSString *t, BOOL filled, void (^act)(void)) {
     b.semanticContentAttribute = RYSem();
     return b;
 }
-// icon-over-label pill tab (ported from the Discord build): selected = filled accent pill with glow, else muted
+// icon-over-label pill tab (selected = filled accent pill with glow, else muted)
 static UIButton *RYIconTab(NSString *name, NSString *sym, BOOL sel, void (^act)(void)) {
     UIButtonConfiguration *c = [UIButtonConfiguration filledButtonConfiguration];
     c.title = name; c.image = [UIImage systemImageNamed:sym];
@@ -281,7 +281,7 @@ static NSArray<UIWindow *> *RYAppWindows(void) {
     NSMutableArray *a = [NSMutableArray new];
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
         if (![s isKindOfClass:UIWindowScene.class]) continue;
-        for (UIWindow *w in ((UIWindowScene *)s).windows) { if (![NSStringFromClass(w.class) isEqual:@"RYWindow"]) [a addObject:w]; }
+        for (UIWindow *w in ((UIWindowScene *)s).windows) { NSString *wc = NSStringFromClass(w.class); if (![wc isEqual:@"RYWindow"] && ![wc isEqual:@"RYCatWindow"]) [a addObject:w]; }
     }
     return a;
 }
@@ -320,20 +320,27 @@ static void RYNoteRoute(void) {
     for (AVAudioSessionPortDescription *p in AVAudioSession.sharedInstance.currentRoute.outputs)
         if ([p.portType isEqualToString:AVAudioSessionPortBuiltInSpeaker]) { gLastSpkr = YES; return; }
 }
+// stepping DOWN from the mic tears down the duplex (VPIO) unit and the app reconfigures the shared session to a
+// playback-only state. That transition can race: the session is briefly left inactive, or the route sticks on the
+// earpiece, and you stop hearing the people who are still on the mic. One single retry can fire mid-transition and
+// miss it, so we re-assert the session active (and put the output back on the speaker if it fell to the earpiece with
+// nothing plugged in) several times across ~2.5s, which covers the reconfigure whenever it lands.
+static void RYAudioRecoverOnce(NSString *why) {
+    AVAudioSession *s = AVAudioSession.sharedInstance; NSError *e = nil;
+    BOOL recv = NO, other = NO;
+    for (AVAudioSessionPortDescription *p in s.currentRoute.outputs) {
+        if ([p.portType isEqualToString:AVAudioSessionPortBuiltInReceiver]) recv = YES;
+        else if (![p.portType isEqualToString:AVAudioSessionPortBuiltInSpeaker]) other = YES; // headphones / bluetooth / car: leave alone
+    }
+    [s setActive:YES error:&e];
+    if (recv && !other && gLastSpkr) [s overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:nil];
+    RYLog(@"audio: recover (%@) category=%@ mode=%@ earpiece=%d speakerBefore=%d err=%@", why, s.category, s.mode, recv, gLastSpkr, e);
+}
 static void RYAudioRecover(NSString *why) {
     static CFAbsoluteTime last = 0; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - last < 1.5) return; last = now;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        AVAudioSession *s = AVAudioSession.sharedInstance; NSError *e = nil;
-        BOOL recv = NO, other = NO;
-        for (AVAudioSessionPortDescription *p in s.currentRoute.outputs) {
-            if ([p.portType isEqualToString:AVAudioSessionPortBuiltInReceiver]) recv = YES;
-            else if (![p.portType isEqualToString:AVAudioSessionPortBuiltInSpeaker]) other = YES; // headphones / bluetooth / car: leave alone
-        }
-        [s setActive:YES error:&e];
-        if (recv && !other && gLastSpkr) [s overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:nil];
-        RYLog(@"audio: recover (%@) category=%@ mode=%@ earpiece=%d speakerBefore=%d err=%@", why, s.category, s.mode, recv, gLastSpkr, e);
-    });
+    if (now - last < 0.8) return; last = now;
+    for (NSNumber *d in @[@0.3, @0.8, @1.5, @2.5])
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ RYAudioRecoverOnce(why); });
 }
 static NSString *RYLogTail(void) {
     NSString *t = [NSString stringWithContentsOfFile:[RYDir(@"logs") stringByAppendingPathComponent:@"events.txt"] encoding:NSUTF8StringEncoding error:nil] ?: @"";
@@ -347,21 +354,17 @@ static void RYStartEventLog(void) {
         UIApplicationDidReceiveMemoryWarningNotification: @"app: MEMORY WARNING", UIApplicationWillTerminateNotification: @"app: will terminate",
         AVAudioSessionMediaServicesWereResetNotification: @"audio: media services reset", NSProcessInfoPowerStateDidChangeNotification: @"power state changed"};
     for (NSString *n in names) { NSString *msg = names[n]; [nc addObserverForName:n object:nil queue:nil usingBlock:^(NSNotification *x) { RYLog(@"%@", msg); }]; }
-    // media services reset wipes the session — rebuild it
-    [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification object:nil queue:nil usingBlock:^(NSNotification *x) { RYAudioRecover(@"media services reset"); }];
     [nc addObserverForName:AVAudioSessionInterruptionNotification object:nil queue:nil usingBlock:^(NSNotification *x) {
         RYLog(@"audio: interruption type=%@ reason=%@", x.userInfo[AVAudioSessionInterruptionTypeKey], x.userInfo[AVAudioSessionInterruptionReasonKey]);
         if ([x.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] == AVAudioSessionInterruptionTypeEnded) RYAudioRecover(@"interruption ended");
     }];
+    [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification object:nil queue:nil usingBlock:^(NSNotification *x) { RYAudioRecover(@"media services reset"); }];
     [nc addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:nil usingBlock:^(NSNotification *x) {
         NSUInteger reason = [x.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
         RYLog(@"audio: route change reason=%lu", (unsigned long)reason);
         RYNoteRoute();
-        // Stepping down from the mic silences the room: Rave reconfigures the session and the output can end
-        // up dead or on the earpiece, but the triggering route change is NOT always a CategoryChange — it can
-        // be Override / RouteConfigurationChange / NoSuitableRouteForCategory. Recover on ANY route change; the
-        // recover is internally throttled (1.5s) and conservative (only re-activates + restores speaker under
-        // the same guard), so it never forces speaker when headphones/BT are connected or mutes anything.
+        // stepping off the mic silences the room; the triggering route change isn't always CategoryChange, so
+        // recover on any route change except plugging/unplugging headphones (which are legitimate user changes)
         if (reason != AVAudioSessionRouteChangeReasonNewDeviceAvailable &&
             reason != AVAudioSessionRouteChangeReasonOldDeviceUnavailable)
             RYAudioRecover(@"route change");
@@ -769,13 +772,8 @@ static void RYBrandWalk(UIView *v, NSArray *toks) {
     for (UIView *s in v.subviews) RYBrandWalk(s, toks);
 }
 
-// =========================================================================================================
-// Cinematic intro — one 8ubah splash per app launch, ported from the Discord build. Black canvas + purple
-// haze -> the mark springs in and glows -> short pulse hold -> bursts into purple particles and dissolves ->
-// fades out and the overlay window removes itself (~3.3s). Shown OVER Rave in its own alert-level window with
-// touches disabled, so it never blocks the app; auto-cleans; skipped in crash-safe mode. The wordmark uses
-// RYBrand() so it reads "8ubah" (or whatever brand name is set). Original mark, drawn in code (no artwork).
-// =========================================================================================================
+// Cinematic 8ubah intro splash, one per launch: haze + the mark springs in + glow pulse + particle burst,
+// shown in a touch-through alert window, auto-cleans ~3.3s, skipped in safe mode. Wordmark = RYBrand() (8ubah).
 static void RYShowIntro(UIWindowScene *scene) {
     if (!scene) return;
     CGRect sb = scene.coordinateSpace.bounds; if (sb.size.width < 50) sb = UIScreen.mainScreen.bounds;
@@ -784,12 +782,10 @@ static void RYShowIntro(UIWindowScene *scene) {
     UIViewController *vc = [UIViewController new]; vc.view.backgroundColor = UIColor.blackColor; vc.view.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     win.rootViewController = vc; win.frame = sb; win.hidden = NO;
     UIView *root = vc.view;
-    // radial purple haze behind the mark
     CAGradientLayer *haze = [CAGradientLayer layer]; haze.type = kCAGradientLayerRadial; haze.frame = sb;
     haze.colors = @[(id)[UIColor colorWithRed:0.42 green:0.25 blue:0.98 alpha:0.55].CGColor, (id)UIColor.clearColor.CGColor];
     haze.startPoint = CGPointMake(0.5, 0.5); haze.endPoint = CGPointMake(1.0, 1.0); haze.opacity = 0;
     [root.layer addSublayer:haze];
-    // logo column: glowing "8" tile + the 8ubah wordmark
     UILabel *mark = RYLabel(@"8", 44, UIFontWeightHeavy, UIColor.whiteColor); mark.textAlignment = NSTextAlignmentCenter;
     UIView *box = [UIView new]; box.backgroundColor = RYAccent(); box.layer.cornerRadius = 22; box.layer.cornerCurve = kCACornerCurveContinuous;
     box.layer.shadowColor = RYAccent().CGColor; box.layer.shadowOpacity = 0.95; box.layer.shadowRadius = 30; box.layer.shadowOffset = CGSizeZero; box.layer.masksToBounds = NO;
@@ -800,12 +796,9 @@ static void RYShowIntro(UIWindowScene *scene) {
     [root addSubview:col]; col.translatesAutoresizingMaskIntoConstraints = NO;
     [NSLayoutConstraint activateConstraints:@[[col.centerXAnchor constraintEqualToAnchor:root.centerXAnchor], [col.centerYAnchor constraintEqualToAnchor:root.centerYAnchor]]];
     col.alpha = 0; col.transform = CGAffineTransformMakeScale(0.7, 0.7);
-    // 1) logo springs in with the haze
     [UIView animateWithDuration:0.7 delay:0.1 usingSpringWithDamping:0.68 initialSpringVelocity:0.6 options:UIViewAnimationOptionCurveEaseOut animations:^{ col.alpha = 1; col.transform = CGAffineTransformIdentity; } completion:nil];
     CABasicAnimation *hz = [CABasicAnimation animationWithKeyPath:@"opacity"]; hz.fromValue = @0; hz.toValue = @1; hz.beginTime = CACurrentMediaTime() + 0.1; hz.duration = 0.7; hz.fillMode = kCAFillModeForwards; hz.removedOnCompletion = NO; [haze addAnimation:hz forKey:@"in"];
-    // 2) short glow pulse while it holds
     CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"transform.scale"]; pulse.fromValue = @1.0; pulse.toValue = @1.06; pulse.duration = 0.6; pulse.autoreverses = YES; pulse.beginTime = CACurrentMediaTime() + 0.85; pulse.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut]; [box.layer addAnimation:pulse forKey:@"pulse"];
-    // 3) particle burst + dissolve at ~2.0s
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         CAEmitterLayer *em = [CAEmitterLayer layer];
         em.emitterPosition = CGPointMake(CGRectGetMidX(sb), CGRectGetMidY(sb) - 40);
@@ -819,7 +812,6 @@ static void RYShowIntro(UIWindowScene *scene) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ em.birthRate = 0; });
         [UIView animateWithDuration:0.8 animations:^{ col.alpha = 0; col.transform = CGAffineTransformMakeScale(1.25, 1.25); haze.opacity = 0; }];
     });
-    // 4) remove the overlay window
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [UIView animateWithDuration:0.4 animations:^{ win.alpha = 0; } completion:^(BOOL f) { win.hidden = YES; }];
     });
@@ -1310,7 +1302,8 @@ static volatile int gMicOn = 0, gMicMode = 0, gMicPreset = 0;
 static volatile float gMicSemi = 0, gMicEcho = 0, gMicGain = 1;
 static volatile long long gMicCallsA = 0, gMicCallsU = 0, gMicCallsT = 0, gMicProc = 0;
 static volatile int gMicRebound = 0, gMicWrapped = 0, gMicTapInst = 0;
-static volatile int gMicDist = 0, gMicRev = 0, gMonOn = 0;
+static volatile int gMicDist = 0, gMonOn = 0;
+static volatile int gRevMic = 0, gRevSong = 0; // Haunted Cavern echo amount 0-100: separate for mic voice and for the stereo/song file
 static volatile int gMicMute = 0; // "سكر صوتي": hard-silences the mic no matter what else is on
 
 // ---- Stereo: play an imported audio/video file through the mic instead of the real voice (kill-mic still overrides it, see RYMicFx)
@@ -1384,12 +1377,45 @@ static void RYStDecode(NSURL *u, void (^done)(BOOL ok, NSString *msg)) {
     });
 }
 
-#define RY_FX_ON (gMicOn || gMicDist || gMicRev || gMicMute || gStOn)   // the "Silver" effects (amplifier, silver echo) work on their own, without the voice-changer switch; Stereo file playback also needs the pipeline live
+#define RY_FX_ON (gMicOn || gMicDist || gRevMic || gMicMute || gStOn || gEqOn || RY_STUDIO)   // the "Silver" effects (amplifier, silver echo) work on their own, without the voice-changer switch; Stereo file playback also needs the pipeline live
 enum { RV_DRY, RV_ELVL, RV_ESEND, RV_LLVL, RV_SIZE, RV_PRE, RV_DECAY, RV_DIFF, RV_SPIN, RV_WANDER, RV_HC, RV_EDAMP, RV_LDAMP, RV_LC, RV_LB, RV_BF, RV_N };
-static const float kRvDef[RV_N] = {46, 69, 69, 69, 32, 100, 10, 0, 0, 40, 16000, 16000, 9400, 137, 100, 600}; // the Dragonfly Room Reverb values from the screenshot
-static volatile float gRv[RV_N] = {46, 69, 69, 69, 32, 100, 10, 0, 0, 40, 16000, 16000, 9400, 137, 100, 600};
+// Haunted Cavern voicing (the SB0490 "silver card" EAX preset): big dark cave, long tail, slow modulation for the eerie shimmer.
+// order: DRY ELVL ESEND LLVL SIZE PRE DECAY DIFF SPIN WANDER HC EDAMP LDAMP LC LB BF. Fixed now; only the amount (0-100) is exposed.
+static const float kRvDef[RV_N] = {100, 42, 85, 92, 60, 70, 7.0f, 78, 0.6f, 50, 6000, 6500, 6500, 150, 40, 110}; // Haunted Cavern: long lingering tail (RT60~5.4s)
+static volatile float gRv[RV_N]  = {100, 42, 85, 92, 60, 70, 7.0f, 78, 0.6f, 50, 6000, 6500, 6500, 150, 40, 110};
 static volatile float gDistGain = 1000.f, gDistOut = 0.7f, gDistGate = 0.0018f; // amplifier: +60 dB, -3 dB out, gate at -55 dB
 static char gMicFmt[96] = "-"; static char gMicLast[200] = "-"; static volatile long long gMicSkip = 0; static volatile double gMicHWRate = 48000;
+
+// ---- Equalizer (tab "Isolation"): 10 peaking bands on YOUR real mic voice. Defaults = the owner's screenshot of the PC equalizer
+// (frequency in Hz / gain in dB read off the picture). Off until the owner switches it on; then it is part of the mic chain (RY_FX_ON).
+#define RYEQ_N 10
+// band type: 0 = peaking, 1 = low shelf, 2 = high shelf. Default (and "Flat" preset) = every dot at 0 dB.
+static const float kEqF[RYEQ_N] = {31.f, 62.f, 125.f, 250.f, 500.f, 1000.f, 2000.f, 4000.f, 8000.f, 16000.f};
+static const float kEqG[RYEQ_N] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+static volatile int gEqOn = 0, gEqVer = 1;
+static volatile float gEqF[RYEQ_N] = {31.f, 62.f, 125.f, 250.f, 500.f, 1000.f, 2000.f, 4000.f, 8000.f, 16000.f};
+static volatile float gEqG[RYEQ_N] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+static volatile float gEqQ[RYEQ_N] = {1.1f, 1.1f, 1.1f, 1.1f, 1.1f, 1.1f, 1.1f, 1.1f, 1.1f, 1.1f};
+static volatile int gEqT[RYEQ_N] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+static volatile float gEqPre = 0;
+// studio chain (tab "Isolation"): Clearcast-style noise suppression, noise reduction (background / impact), noise gate, compressor. All off by default.
+static volatile int gNcOn = 0, gNrBgOn = 0, gNrImpOn = 0, gGateOn = 0, gGateAuto = 0, gCompOn = 0;
+static volatile float gNcAmt = 0.2f, gNrBg = 0.f, gNrImp = 0.f, gGateThr = -56.3f, gCompLvl = 1.f;
+#define RY_STUDIO (gNcOn || gNrBgOn || gNrImpOn || gGateOn || gCompOn)
+// built-in presets (name, 10 x freq, 10 x gain dB, 10 x Q, 10 x type)
+typedef struct { const char *name; float f[RYEQ_N], g[RYEQ_N], q[RYEQ_N]; int t[RYEQ_N]; } RYEqPreset;
+static const RYEqPreset kEqPresets[] = {
+    {"Flat",          {31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, {1.1f, 1.1f, 1.1f, 1.1f, 1.1f, 1.1f, 1.1f, 1.1f, 1.1f, 1.1f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    {"rayan",         {30, 90, 300, 500, 1000, 2000, 4000, 12000, 13600, 17400}, {-1.5f, 9.1f, -1.3f, 0, -2.8f, 3.0f, 4.0f, 12.0f, 3.3f, 4.0f}, {1.1f, 1.1f, 1.1f, 1.1f, 1.1f, 1.1f, 1.1f, 1.1f, 1.1f, 1.1f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    {"Studio Vocal",  {80, 160, 300, 500, 1000, 2000, 3500, 6000, 10000, 14000}, {-6.f, -1.5f, -2.0f, -1.0f, 0, 1.5f, 3.0f, 1.5f, 1.5f, 2.0f}, {0.7f, 1.0f, 1.2f, 1.0f, 1.0f, 1.0f, 1.2f, 1.0f, 1.0f, 0.7f}, {1, 0, 0, 0, 0, 0, 0, 0, 0, 2}},
+    {"Broadcast",     {70, 120, 220, 400, 800, 1600, 3000, 5000, 9000, 14000}, {-5.f, 2.5f, 1.5f, -2.0f, 0, 1.0f, 2.5f, 1.0f, -1.0f, 1.5f}, {0.7f, 1.0f, 1.0f, 1.2f, 1.0f, 1.0f, 1.1f, 1.0f, 1.0f, 0.7f}, {1, 0, 0, 0, 0, 0, 0, 0, 0, 2}},
+    {"Crystal Clear", {60, 120, 250, 500, 1000, 2000, 3500, 6000, 10000, 15000}, {-6.f, -2.0f, -1.5f, -2.0f, 0, 2.0f, 3.5f, 2.5f, 2.0f, 3.0f}, {0.7f, 1.0f, 1.2f, 1.0f, 1.0f, 1.0f, 1.2f, 1.0f, 1.0f, 0.7f}, {1, 0, 0, 0, 0, 0, 0, 0, 0, 2}},
+    {"Deep Voice",    {60, 100, 160, 300, 600, 1200, 2400, 4800, 9000, 14000}, {2.0f, 4.5f, 3.0f, 0.5f, -1.0f, -1.0f, 0.5f, 1.0f, 0, 0}, {0.7f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.7f}, {1, 0, 0, 0, 0, 0, 0, 0, 0, 2}},
+    {"فضي 1",         {31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000}, {1, 2, 2, 1, -2, 4, 5, 6, 5, 5}, {1.1f,1.1f,1.1f,1.1f,1.1f,1.1f,1.1f,1.1f,1.1f,1.1f}, {0,0,0,0,0,0,0,0,0,0}},
+    {"فضي 2",         {31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000}, {6, 10, 12, 12, 0, -3, 1, 4, 5, 5}, {1.1f,1.1f,1.1f,1.1f,1.1f,1.1f,1.1f,1.1f,1.1f,1.1f}, {0,0,0,0,0,0,0,0,0,0}},
+    {"فضي 3",         {31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000}, {-1, -2, -2, -3, -12, 12, 12, 12, 12, 12}, {1.1f,1.1f,1.1f,1.1f,1.1f,1.1f,1.1f,1.1f,1.1f,1.1f}, {0,0,0,0,0,0,0,0,0,0}},
+};
+#define RY_NEQP ((int)(sizeof(kEqPresets) / sizeof(kEqPresets[0])))
 
 #define RYM_BUF 8192      // pitch history (power of two)
 #define RYM_ECHO 32768    // echo line (power of two)
@@ -1399,7 +1425,10 @@ typedef struct {
     float cb[8][4096]; unsigned ci[8]; float cf[8]; float ab[4][1024]; unsigned ai[4]; // room reverb: 8 combs + 4 all-passes
     float pre[16384]; unsigned pw; float er[8192]; unsigned erw;      // pre-delay + early reflections
     float rlc, elp, olp, blp, lfo;                                    // reverb filters + modulation
+    int eqVer; double eqSr; float eqc[RYEQ_N][5]; float eqz[RYEQ_N][2]; unsigned char eqAct[RYEQ_N];   // equalizer: coefficients (b0 b1 b2 a1 a2) + state per band
+    float stEnv, stFloor, stGate, stOpen, stFast, stSlow, stHx, stCe, stInit;   // studio chain state
 } RYVS;
+static RYVS gVS[3]; // 0 = AudioUnitRender, 1 = AUAudioUnit block, 2 = AVAudioEngine tap (separate state: they may run at the same time)
 static RYVS gVS[3]; // 0 = AudioUnitRender, 1 = AUAudioUnit block, 2 = AVAudioEngine tap (separate state: they may run at the same time)
 
 
@@ -1457,19 +1486,104 @@ static inline float RYRev(float x, RYVS *s, const RYRevC *c) {
     s->olp = wet * (1.f - c->hc) + s->olp * c->hc;                                       // high cut
     return x * c->dry + s->olp;
 }
+// Equalizer. Coefficients are rebuilt only when the owner changes something (gEqVer) or the capture sample rate changes. A band above 45% of the sample
+// rate (e.g. 17 kHz when the phone captures at 16 kHz) is skipped. After the bands a soft limiter (knee at 0.8) keeps +12 dB boosts from clipping.
+// RBJ biquad for one band: type 0 peaking, 1 low shelf, 2 high shelf. o = {b0, b1, b2, a1, a2} already divided by a0. Returns NO when the band does nothing.
+static BOOL RYEqCoef(int t, float f, float g, float q, double sr, double *o) {
+    if (fabsf(g) < 0.05f || f < 15.f || f > 0.45f * (float)sr) return NO;
+    if (q < 0.2f) q = 0.2f; if (q > 10.f) q = 10.f;
+    double A = pow(10.0, g / 40.0), w0 = 2.0 * M_PI * f / sr, cw = cos(w0), al = sin(w0) / (2.0 * q), b0, b1, b2, a0, a1, a2;
+    if (t == 1 || t == 2) {
+        double sq = 2.0 * sqrt(A) * al;
+        if (t == 1) { b0 = A * ((A + 1) - (A - 1) * cw + sq); b1 = 2 * A * ((A - 1) - (A + 1) * cw); b2 = A * ((A + 1) - (A - 1) * cw - sq); a0 = (A + 1) + (A - 1) * cw + sq; a1 = -2 * ((A - 1) + (A + 1) * cw); a2 = (A + 1) + (A - 1) * cw - sq; }
+        else        { b0 = A * ((A + 1) + (A - 1) * cw + sq); b1 = -2 * A * ((A - 1) + (A + 1) * cw); b2 = A * ((A + 1) + (A - 1) * cw - sq); a0 = (A + 1) - (A - 1) * cw + sq; a1 = 2 * ((A - 1) - (A + 1) * cw); a2 = (A + 1) - (A - 1) * cw - sq; }
+    } else { b0 = 1 + al * A; b1 = -2 * cw; b2 = 1 - al * A; a0 = 1 + al / A; a1 = -2 * cw; a2 = 1 - al / A; }
+    o[0] = b0 / a0; o[1] = b1 / a0; o[2] = b2 / a0; o[3] = a1 / a0; o[4] = a2 / a0; return YES;
+}
+static void RYEqPrep(RYVS *s, double sr) {
+    if (s->eqVer == gEqVer && s->eqSr == sr) return;
+    for (int b = 0; b < RYEQ_N; b++) {
+        double o[5]; s->eqAct[b] = 0;
+        if (RYEqCoef(gEqT[b], gEqF[b], gEqG[b], gEqQ[b], sr, o)) { for (int k = 0; k < 5; k++) s->eqc[b][k] = (float)o[k]; s->eqAct[b] = 1; }
+    }
+    s->eqVer = gEqVer; s->eqSr = sr;
+}
+static inline float RYEqRun(float x, RYVS *s, float pre) {
+    float y = x * pre;
+    for (int b = 0; b < RYEQ_N; b++) if (s->eqAct[b]) {
+        const float *c = s->eqc[b]; float o = c[0] * y + s->eqz[b][0];
+        s->eqz[b][0] = c[1] * y - c[3] * o + s->eqz[b][1]; s->eqz[b][1] = c[2] * y - c[4] * o; y = o;
+    }
+    float a = fabsf(y); if (a > 0.8f) y = copysignf(0.8f + 0.2f * tanhf((a - 0.8f) / 0.2f), y);
+    return y;
+}
+// Studio chain. Everything works from a peak envelope of the raw voice and a tracked noise floor (falls fast, rises over ~6 s), so it needs no calibration.
+//  noise cancellation / background reduction: downward expander relative to the floor (+ a gentle low cut); impact: clamps very fast transients; gate: hysteresis gate (fixed or auto = floor x 3).
+//  This is a time-domain approximation of Clearcast, not a neural network: it removes noise in the pauses, it does not separate noise from the voice while you talk.
+typedef struct { float rEnv, rFast, aSlow, aG, rG, rise, fall, hp, aC, rC, gateLin; } RYStC;
+static void RYStPrep(RYStC *c, double sr) {
+    const float r = (float)sr;
+    c->rEnv = expf(-1.f / (0.03f * r)); c->rFast = expf(-1.f / (0.003f * r)); c->aSlow = 1.f - expf(-1.f / (0.06f * r));
+    c->aG = 1.f - expf(-1.f / (0.003f * r)); c->rG = 1.f - expf(-1.f / (0.08f * r));
+    c->rise = 1.f / (6.f * r); c->fall = 1.f - expf(-1.f / (0.02f * r)); c->hp = 1.f - expf(-6.2831853f * 70.f / r);
+    c->aC = 1.f - expf(-1.f / (0.005f * r)); c->rC = 1.f - expf(-1.f / (0.12f * r)); c->gateLin = powf(10.f, gGateThr / 20.f);
+}
+static inline float RYStudioIn(float x, RYVS *s, const RYStC *c) {
+    float a = fabsf(x);
+    s->stEnv = a > s->stEnv ? a : s->stEnv * c->rEnv; const float env = s->stEnv;
+    if (s->stInit < 0.5f) { s->stFloor = fmaxf(env, 1e-3f); s->stInit = 1.f; }
+    s->stFloor += (env - s->stFloor) * (env < s->stFloor ? c->fall : c->rise);
+    if (s->stFloor < 1e-5f) s->stFloor = 1e-5f;
+    float g = 1.f;
+    if (gNcOn || gNrBgOn) {
+        float amt = gNcOn ? gNcAmt : gNrBg, k = gNcOn ? 2.f + 5.f * amt : 1.5f + 3.f * amt, p = gNcOn ? 1.f + 2.f * amt : 1.f;
+        float r = env / (s->stFloor * k); if (r < 1.f) g *= powf(fmaxf(r, 1e-3f), p);
+        s->stHx += c->hp * (x - s->stHx); x -= s->stHx * (0.4f + 0.6f * amt);
+    }
+    if (gNrImpOn && !gNcOn) {
+        s->stFast = a > s->stFast ? a : s->stFast * c->rFast; s->stSlow += (a - s->stSlow) * c->aSlow;
+        float allowed = 3.f + 6.f * (1.f - gNrImp), rr = s->stFast / (s->stSlow + 1e-5f); if (rr > allowed) g *= allowed / rr;
+    }
+    if (gGateOn) {
+        float thr = gGateAuto ? s->stFloor * 3.f : c->gateLin;
+        if (env > thr) s->stOpen = 1.f; else if (env < thr * 0.7f) s->stOpen = 0.f;
+        g *= s->stOpen > 0.5f ? 1.f : 0.f;
+    }
+    s->stGate += (g - s->stGate) * (g > s->stGate ? c->aG : c->rG);
+    return x * s->stGate;
+}
+static inline float RYComp(float x, RYVS *s, const RYStC *c) {
+    float a = fabsf(x); s->stCe += (a - s->stCe) * (a > s->stCe ? c->aC : c->rC);
+    float db = 20.f * log10f(fmaxf(s->stCe, 1e-6f)), thr = -20.f, ratio = 1.f + 3.f * gCompLvl, red = db > thr ? (db - thr) * (1.f - 1.f / ratio) : 0.f;
+    float gdb = 0.4f * (-thr) * (1.f - 1.f / ratio) - red;   // makeup = 40% of the maximum reduction
+    return x * exp2f(gdb * 0.16609640f);
+}
 // pitch shift = two read taps on a delay line that slides at (1 - ratio) samples per sample, cross-faded with a Hann window
+// amount 0-100 -> wet scale. Low numbers are generous on purpose: on the real card people dial ~2-6, so the curve is eased.
+static inline float RYRevAmt(int amt) { if (amt <= 0) return 0.f; if (amt > 100) amt = 100; return powf((float)amt / 100.f, 0.45f); }
+static RYVS gSongVS; // the song/Stereo file gets its OWN cavern state so it never shares delay lines with the mic voice
+static void RYCavern(float *x, int n, double sr, RYVS *s, int amount) {
+    if (amount <= 0) return;
+    if (s->sr != sr) { memset(s, 0, sizeof(RYVS)); s->sr = sr; }
+    RYRevC rc; RYRevPrep(&rc, sr);
+    float a = RYRevAmt(amount); rc.dry = 1.f; rc.elv *= a; rc.llv *= a; // keep the full dry signal, scale only the wet by the amount
+    for (int i = 0; i < n; i++) { float y = RYRev(x[i], s, &rc); if (y > 1.f) y = 1.f; else if (y < -1.f) y = -1.f; x[i] = y; }
+}
 static void RYVoiceBlock(float *x, int n, double sr, RYVS *s) {
     if (s->sr != sr) { memset(s, 0, sizeof(RYVS)); s->sr = sr; s->d1 = (float)(0.016 * sr); }
     if (gMicMute) { memset(x, 0, (size_t)n * sizeof(float)); return; } // overrides everything else, on purpose
-    const int W = (int)(0.032 * sr); const int revOn = gMicRev; RYRevC rc; if (revOn) RYRevPrep(&rc, sr);
+    const int W = (int)(0.032 * sr); const int revAmt = gRevMic, revOn = revAmt > 0; RYRevC rc;
+    if (revOn) { RYRevPrep(&rc, sr); float a = RYRevAmt(revAmt); rc.dry = 1.f; rc.elv *= a; rc.llv *= a; }
     const int mst = gMicOn; // pitch / voice / echo / mic level belong to the main switch; amplifier and silver echo have their own
     const float semi = mst ? gMicSemi : 0.f, echo = mst ? gMicEcho : 0.f, gain = mst ? gMicGain : 1.f; const int mode = mst ? gMicMode : 0;
     const float dd = 1.f - powf(2.f, semi / 12.f);
     const BOOL pitch = fabsf(semi) > 0.05f;
+    const int eqOn = gEqOn; const float eqPre = powf(10.f, gEqPre / 20.f); if (eqOn) RYEqPrep(s, sr);
+    const int studio = RY_STUDIO, compOn = studio && gCompOn; RYStC sc; if (studio) RYStPrep(&sc, sr);
     int ed = (int)(0.27 * sr); if (ed >= RYM_ECHO) ed = RYM_ECHO - 1;
     const float rph = (float)(2.0 * M_PI * 70.0 / sr);
     for (int i = 0; i < n; i++) {
-        float in = x[i] * gain, y = in;
+        float in = x[i] * gain; if (studio) in = RYStudioIn(in, s, &sc); float y = in;
         if (pitch) {
             s->hist[s->w & (RYM_BUF - 1)] = in;
             float acc = 0; float *dk[2] = { &s->d0, &s->d1 };
@@ -1486,6 +1600,8 @@ static void RYVoiceBlock(float *x, int n, double sr, RYVS *s) {
         if (gMicDist) y = RYDist(y, s);
         if (revOn) y = RYRev(y, s, &rc);
         if (echo > 0.01f) { float e = s->eb[(s->ew - (unsigned)ed) & (RYM_ECHO - 1)]; s->eb[s->ew & (RYM_ECHO - 1)] = y + e * 0.4f; s->ew++; y += e * echo; }
+        if (eqOn) y = RYEqRun(y, s, eqPre);
+        if (compOn) y = RYComp(y, s, &sc);
         if (y > 1.f) y = 1.f; else if (y < -1.f) y = -1.f;
         x[i] = y;
     }
@@ -1543,6 +1659,172 @@ static void RYStMonSet(BOOL on) {
     if (on && gStOn) { gMonR = gMonW; RYMonEngineStart(); }
     else if (!on && !gMonOn) RYMonEngineStop();
 }
+// ---- Recorder (tab "Record"): iOS leaves the voice-call audio out of the normal screen recording, so the app records itself. Video = in-app ReplayKit capture (video frames only, looked up at
+// run time), audio = what this tweak already sees: YOUR microphone after the effects (RYMicFx) + everybody else's voices = the playout render callback of the audio unit (RYAUSetProp wraps
+// kAudioUnitProperty_SetRenderCallback, input bus 0). Both are resampled to 48 kHz mono, mixed on a 20 ms timer and written with the frames into an mp4 (AVAssetWriter). ASSUMED until the
+// status line shows both counters moving (mic / voices).
+static volatile int gRecOn = 0, gRecMicOn = 1;
+static volatile int gRecRKAudio = 0; // 1 once ReplayKit delivers the app's audio (room voices); then the AU playout tap stands down to avoid doubling
+#define RYREC_N (1 << 18)
+static float gRecRingM[RYREC_N], gRecRingP[RYREC_N]; static volatile unsigned gRecWM = 0, gRecRM = 0, gRecWP = 0, gRecRP = 0;
+static volatile long long gRecMicN = 0, gRecPlayN = 0, gRecVidN = 0, gRecAudN = 0, gRecHook = 0; static volatile double gRecStart = 0;
+typedef struct { double pos; float last; } RYRsS; static RYRsS gRsM, gRsP;
+static void RYRecPush(float *ring, volatile unsigned *w, RYRsS *st, const float *x, int n, double sr) {
+    if (n <= 0) return; if (sr < 4000) sr = 48000;
+    double step = sr / 48000.0, pos = st->pos; float last = st->last; unsigned wi = *w;
+    while (pos < (double)(n - 1)) { int i = (int)floor(pos); float a = i < 0 ? last : x[i], b = x[i + 1], fr = (float)(pos - (double)i); ring[wi & (RYREC_N - 1)] = a + (b - a) * fr; wi++; pos += step; }
+    st->pos = pos - (double)n; st->last = x[n - 1]; __sync_synchronize(); *w = wi;
+}
+static void RYRecMic(const float *x, int n, double sr) { if (!gRecOn || !gRecMicOn) return; gRecMicN += n; RYRecPush(gRecRingM, &gRecWM, &gRsM, x, n, sr); }
+// mono float copy of channel 0 of a raw buffer list, then into the "voices" ring
+static void RYRecPlayTap(const AudioStreamBasicDescription *f, UInt32 n, AudioBufferList *io) {
+    if (!f || !io || !io->mNumberBuffers || f->mFormatID != kAudioFormatLinearPCM) return;
+    BOOL isFloat = (f->mFormatFlags & kAudioFormatFlagIsFloat) != 0, planar = (f->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0; UInt32 bits = f->mBitsPerChannel, ch = f->mChannelsPerFrame ? f->mChannelsPerFrame : 1;
+    if (!((isFloat && bits == 32) || (!isFloat && bits == 16))) return;
+    static __thread float tmp[4096]; UInt32 frames = planar ? io->mBuffers[0].mDataByteSize / (bits / 8) : io->mBuffers[0].mDataByteSize / (ch * (bits / 8)); if (frames > n) frames = n; if (frames > 4096) frames = 4096;
+    void *d = io->mBuffers[0].mData; if (!d) return; UInt32 st = planar ? 1 : ch;
+    for (UInt32 i = 0; i < frames; i++) tmp[i] = isFloat ? ((float *)d)[i * st] : (float)((int16_t *)d)[i * st] / 32768.f;
+    gRecPlayN += frames; RYRecPush(gRecRingP, &gRecWP, &gRsP, tmp, (int)frames, f->mSampleRate > 0 ? f->mSampleRate : 48000);
+}
+// playout: wrap the render callback the audio unit pulls its speaker data from
+typedef struct { AURenderCallback proc; void *ref; AudioUnit au; AudioStreamBasicDescription f; int have; } RYPbCtx;
+static OSStatus RYPlayCB(void *ref, AudioUnitRenderActionFlags *fl, const AudioTimeStamp *ts, UInt32 bus, UInt32 n, AudioBufferList *io) {
+    RYPbCtx *c = (RYPbCtx *)ref; OSStatus r = c->proc(c->ref, fl, ts, bus, n, io);
+    if (r != noErr || !gRecOn || !io) return r;
+    if (!c->have) {
+        UInt32 sz = sizeof c->f; memset(&c->f, 0, sizeof c->f);
+        BOOL got = AudioUnitGetProperty(c->au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &c->f, &sz) == noErr && c->f.mSampleRate > 0;
+        if (!got) { sz = sizeof c->f; memset(&c->f, 0, sizeof c->f); got = AudioUnitGetProperty(c->au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &c->f, &sz) == noErr && c->f.mSampleRate > 0; }
+        if (!got) { // the property wasn't available: infer the format from the buffer the callback just filled, so room audio is still captured
+            memset(&c->f, 0, sizeof c->f);
+            BOOL planar = io->mNumberBuffers > 1; UInt32 bch = planar ? io->mNumberBuffers : (io->mBuffers[0].mNumberChannels ? io->mBuffers[0].mNumberChannels : 1);
+            UInt32 bpf = n ? io->mBuffers[0].mDataByteSize / n : 0; BOOL isF = planar ? (bpf >= 4) : (bpf >= 4u * bch); // 4 bytes/frame/chan => float32, else int16
+            double ssr = AVAudioSession.sharedInstance.sampleRate; if (ssr < 4000) ssr = 48000;
+            c->f.mSampleRate = ssr; c->f.mFormatID = kAudioFormatLinearPCM; c->f.mChannelsPerFrame = bch ? bch : 1; c->f.mFramesPerPacket = 1;
+            c->f.mBitsPerChannel = isF ? 32 : 16; c->f.mFormatFlags = isF ? (kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked) : (kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked);
+            if (planar) c->f.mFormatFlags |= kAudioFormatFlagIsNonInterleaved;
+            UInt32 bytes = isF ? 4 : 2; c->f.mBytesPerFrame = planar ? bytes : bytes * c->f.mChannelsPerFrame; c->f.mBytesPerPacket = c->f.mBytesPerFrame;
+        }
+        c->have = 1;
+    }
+    if (fl && (*fl & kAudioUnitRenderAction_OutputIsSilence)) return r;
+    if (!gRecRKAudio) RYRecPlayTap(&c->f, n, io);   // fallback only: once ReplayKit app audio arrives it becomes the voices source
+    return r;
+}
+// ReplayKit's app-audio sample buffer (the room voices the app plays) -> the "voices" ring, mixed by the record timer
+static void RYRecAppBuf(CMSampleBufferRef sb) {
+    if (!gRecOn || !sb || !CMSampleBufferDataIsReady(sb)) return;
+    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sb);
+    const AudioStreamBasicDescription *asbd = fmt ? CMAudioFormatDescriptionGetStreamBasicDescription(fmt) : NULL;
+    if (!asbd) return;
+    char store[sizeof(AudioBufferList) + 7 * sizeof(AudioBuffer)]; AudioBufferList *abl = (AudioBufferList *)store; CMBlockBufferRef bb = NULL;
+    if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, NULL, abl, sizeof store, kCFAllocatorDefault, kCFAllocatorDefault, 0, &bb) == noErr) {
+        RYRecPlayTap(asbd, (UInt32)CMSampleBufferGetNumSamples(sb), abl);
+    }
+    if (bb) CFRelease(bb);
+}
+static OSStatus (*orig_ausetprop)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32);
+static OSStatus RYAUSetProp(AudioUnit u, AudioUnitPropertyID pid, AudioUnitScope sc, AudioUnitElement el, const void *d, UInt32 sz) {
+    if (pid == kAudioUnitProperty_SetRenderCallback && sc == kAudioUnitScope_Input && el == 0 && d && sz >= sizeof(AURenderCallbackStruct) && orig_ausetprop) {
+        const AURenderCallbackStruct *cb = (const AURenderCallbackStruct *)d;
+        if (cb->inputProc && cb->inputProc != RYPlayCB) {
+            RYPbCtx *c = (RYPbCtx *)calloc(1, sizeof(RYPbCtx)); c->proc = cb->inputProc; c->ref = cb->inputProcRefCon; c->au = u;
+            AURenderCallbackStruct n; n.inputProc = RYPlayCB; n.inputProcRefCon = c; gRecHook++;
+            return orig_ausetprop(u, pid, sc, el, &n, sizeof n);
+        }
+    }
+    return orig_ausetprop ? orig_ausetprop(u, pid, sc, el, d, sz) : -50;
+}
+// writer + mixer
+static NSObject *gRecLock; static AVAssetWriter *gRecWriter; static AVAssetWriterInput *gRecVIn, *gRecAIn; static NSURL *gRecURL; static dispatch_source_t gRecTimer;
+static double gRecBase, gRecT0; static long long gRecDone;
+static void RYRecAppendPCM(const int16_t *pcm, int frames, CMTime pts) {
+    AudioStreamBasicDescription a; memset(&a, 0, sizeof a); a.mSampleRate = 48000; a.mFormatID = kAudioFormatLinearPCM; a.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    a.mChannelsPerFrame = 1; a.mBitsPerChannel = 16; a.mBytesPerFrame = 2; a.mFramesPerPacket = 1; a.mBytesPerPacket = 2;
+    CMAudioFormatDescriptionRef fd = NULL; if (CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &a, 0, NULL, 0, NULL, NULL, &fd) != noErr) return;
+    size_t len = (size_t)frames * 2; CMBlockBufferRef bb = NULL;
+    if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, len, kCFAllocatorDefault, NULL, 0, len, kCMBlockBufferAssureMemoryNowFlag, &bb) == noErr && bb) {
+        CMBlockBufferReplaceDataBytes(pcm, bb, 0, len);
+        CMSampleBufferRef sb = NULL;
+        if (CMAudioSampleBufferCreateWithPacketDescriptions(kCFAllocatorDefault, bb, true, NULL, NULL, fd, frames, pts, NULL, &sb) == noErr && sb) {
+            if (gRecAIn.isReadyForMoreMediaData) { [gRecAIn appendSampleBuffer:sb]; gRecAudN += frames; }
+            CFRelease(sb);
+        }
+        CFRelease(bb);
+    }
+    CFRelease(fd);
+}
+static void RYRecTick(void) {
+    @synchronized (gRecLock) {
+        if (!gRecOn || !gRecWriter || gRecWriter.status != AVAssetWriterStatusWriting || !gRecAIn) return;
+        long long target = (long long)((CACurrentMediaTime() - gRecT0 - 0.1) * 48000.0), want = target - gRecDone;
+        if (want < 480) return; if (want > 4800) want = 4800;
+        static int16_t out[4800]; unsigned rm = gRecRM, rp = gRecRP, wm = gRecWM, wp = gRecWP;
+        if (wm - rm > 19200) rm = wm - 4800; if (wp - rp > 19200) rp = wp - 4800;                    // fell behind: jump to ~100 ms
+        for (int i = 0; i < (int)want; i++) {
+            float v = 0; if (rm != wm) { v += gRecRingM[rm & (RYREC_N - 1)]; rm++; } if (rp != wp) { v += gRecRingP[rp & (RYREC_N - 1)]; rp++; }
+            v = v > 1.f ? 1.f : (v < -1.f ? -1.f : v); out[i] = (int16_t)(v * 32767.f);
+        }
+        gRecRM = rm; gRecRP = rp;
+        RYRecAppendPCM(out, (int)want, CMTimeMakeWithSeconds(gRecBase + (double)gRecDone / 48000.0, 48000)); gRecDone += want;
+    }
+}
+static void RYRecSetup(CMSampleBufferRef sb) {   // called with gRecLock held, on the first video frame
+    CMVideoFormatDescriptionRef vf = (CMVideoFormatDescriptionRef)CMSampleBufferGetFormatDescription(sb); if (!vf) return;
+    CMVideoDimensions dm = CMVideoFormatDescriptionGetDimensions(vf); if (dm.width < 16 || dm.height < 16) return;
+    NSError *e = nil; AVAssetWriter *w = [[AVAssetWriter alloc] initWithURL:gRecURL fileType:AVFileTypeMPEG4 error:&e]; if (!w) return;
+    double px = (double)dm.width * dm.height, br = px * 3.0 > 8e6 ? 8e6 : px * 3.0;
+    AVAssetWriterInput *vi = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:@{AVVideoCodecKey: AVVideoCodecTypeH264, AVVideoWidthKey: @(dm.width), AVVideoHeightKey: @(dm.height), AVVideoCompressionPropertiesKey: @{AVVideoAverageBitRateKey: @(br), AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel}}];
+    vi.expectsMediaDataInRealTime = YES;
+    AVAssetWriterInput *ai = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:@{AVFormatIDKey: @(kAudioFormatMPEG4AAC), AVSampleRateKey: @48000, AVNumberOfChannelsKey: @1, AVEncoderBitRateKey: @96000}];
+    ai.expectsMediaDataInRealTime = YES;
+    if (![w canAddInput:vi] || ![w canAddInput:ai]) return; [w addInput:vi]; [w addInput:ai];
+    if (![w startWriting]) return;
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb); [w startSessionAtSourceTime:pts];
+    gRecWriter = w; gRecVIn = vi; gRecAIn = ai; gRecBase = CMTimeGetSeconds(pts); gRecT0 = CACurrentMediaTime(); gRecDone = 0; gRecRM = gRecWM; gRecRP = gRecWP; gRsM.pos = gRsP.pos = 0;
+    gRecTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_queue_create("8ubah.rec", DISPATCH_QUEUE_SERIAL));
+    dispatch_source_set_timer(gRecTimer, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), 20 * NSEC_PER_MSEC, 2 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(gRecTimer, ^{ RYRecTick(); }); dispatch_resume(gRecTimer);
+}
+static id RYRecorder(void) {
+    dlopen("/System/Library/Frameworks/ReplayKit.framework/ReplayKit", RTLD_LAZY);
+    Class c = NSClassFromString(@"RPScreenRecorder"); return c ? ((id (*)(id, SEL))objc_msgSend)(c, NSSelectorFromString(@"sharedRecorder")) : nil;
+}
+static void RYRecStart(void (^done)(NSString *err)) {
+    if (gRecOn) { done(nil); return; }
+    id rec = RYRecorder(); if (!rec) { done(T(@"التسجيل غير متاح", @"Recording unavailable")); return; }
+    static dispatch_once_t once; dispatch_once(&once, ^{ gRecLock = [NSObject new]; });
+    NSDateFormatter *df = [NSDateFormatter new]; df.dateFormat = @"yyyyMMdd-HHmmss";
+    @synchronized (gRecLock) { gRecURL = [NSURL fileURLWithPath:[RYDir(@"rec") stringByAppendingPathComponent:[NSString stringWithFormat:@"rec-%@.mp4", [df stringFromDate:NSDate.date]]]]; gRecWriter = nil; gRecVIn = nil; gRecAIn = nil; }
+    gRecMicN = gRecPlayN = gRecVidN = gRecAudN = 0; gRecRKAudio = 0; gRecStart = CACurrentMediaTime(); gRecOn = 1;
+    void (^handler)(CMSampleBufferRef, NSInteger, NSError *) = ^(CMSampleBufferRef sb, NSInteger type, NSError *err) {
+        if (!gRecOn || !sb || !CMSampleBufferDataIsReady(sb)) return;
+        if (type == 2) { gRecRKAudio = 1; RYRecAppBuf(sb); return; }   // 2 = app audio = the room voices the app plays (the reliable source)
+        if (type != 1) return;                                          // 3 = raw device mic (ignored; we record the mic AFTER effects via RYRecMic)
+        @synchronized (gRecLock) {
+            if (!gRecWriter) RYRecSetup(sb);
+            if (gRecWriter && gRecWriter.status == AVAssetWriterStatusWriting && gRecVIn.isReadyForMoreMediaData) { [gRecVIn appendSampleBuffer:sb]; gRecVidN++; }
+        }
+    };
+    void (^comp)(NSError *) = ^(NSError *e) { if (e) { gRecOn = 0; dispatch_async(dispatch_get_main_queue(), ^{ done(T(@"ما قدرت أبدأ التسجيل", @"Could not start recording")); }); } else dispatch_async(dispatch_get_main_queue(), ^{ done(nil); }); };
+    ((void (*)(id, SEL, id, id))objc_msgSend)(rec, NSSelectorFromString(@"startCaptureWithHandler:completionHandler:"), handler, comp);
+}
+static void RYRecStop(void (^done)(NSURL *url, NSString *err)) {
+    if (!gRecOn) { done(nil, nil); return; }
+    gRecOn = 0; id rec = RYRecorder();
+    void (^fin)(void) = ^{
+        AVAssetWriter *w; NSURL *u;
+        @synchronized (gRecLock) {
+            if (gRecTimer) { dispatch_source_cancel(gRecTimer); gRecTimer = nil; }
+            w = gRecWriter; u = gRecURL; gRecWriter = nil;
+            if (w && w.status == AVAssetWriterStatusWriting) { [gRecVIn markAsFinished]; [gRecAIn markAsFinished]; }
+            gRecVIn = nil; gRecAIn = nil;
+        }
+        if (!w || w.status != AVAssetWriterStatusWriting) { dispatch_async(dispatch_get_main_queue(), ^{ done(nil, T(@"ما فيه فيديو", @"No video was captured")); }); return; }
+        [w finishWritingWithCompletionHandler:^{ dispatch_async(dispatch_get_main_queue(), ^{ if (w.status == AVAssetWriterStatusCompleted) done(u, nil); else done(nil, T(@"فشل الحفظ", @"Save failed")); }); }];
+    };
+    if (rec) ((void (*)(id, SEL, id))objc_msgSend)(rec, NSSelectorFromString(@"stopCaptureWithHandler:"), ^(NSError *e) { fin(); }); else fin();
+}
 static inline void RYMicFx(float *t, int c, double sr, RYVS *s) {
     gMonSR = sr; // remembered even while the monitor is off, so the engine starts at the real capture rate
     if (gStOn) {
@@ -1554,6 +1836,7 @@ static inline void RYMicFx(float *t, int c, double sr, RYVS *s) {
             memcpy(tmp, t + done, (size_t)n * sizeof(float));
             RYVoiceBlock(tmp, n, sr, s);                 // tmp = your real voice, exactly as it would normally sound (silence if muted)
             RYStFeed(t + done, n, sr);                    // t[] = the Stereo file, always at full clarity
+            if (gRevSong > 0) RYCavern(t + done, n, sr, &gSongVS, gRevSong); // songs get the Haunted Cavern echo at their own amount
             if (gStMon && !gMonOn) RYMonPush(t + done, n, sr); // I hear the file itself, at the same moment the room does (when "Hear my voice" is on, the mixed signal below is monitored instead)
             for (int i = 0; i < n; i++) { float v = t[done + i] + tmp[i] * 0.55f; t[done + i] = v > 1.f ? 1.f : (v < -1.f ? -1.f : v); }
             done += n;
@@ -1561,6 +1844,7 @@ static inline void RYMicFx(float *t, int c, double sr, RYVS *s) {
     } else if (gMicMute) { memset(t, 0, (size_t)c * sizeof(float)); } // no Stereo playing: muting the mic just means silence
     else if (RY_FX_ON) RYVoiceBlock(t, c, sr, s);
     if (gMonOn) RYMonFeed(t, c, sr);
+    if (gRecOn) RYRecMic(t, c, sr);
 }
 // interleaved: channel 0 is processed and copied to the other channels
 static void RYProcInter(void *data, BOOL isFloat, UInt32 frames, UInt32 ch, double sr, RYVS *s) {
@@ -1620,7 +1904,7 @@ static OSStatus RYAURender(AudioUnit u, AudioUnitRenderActionFlags *fl, const Au
     OSStatus r = orig_aurender ? orig_aurender(u, fl, ts, bus, n, io) : -50;
     if (r != noErr || bus != 1 || !io) return r;
     gMicCallsA++;
-    if (!RY_FX_ON && !gMonOn) return r;
+    if (!RY_FX_ON && !gMonOn && !gRecOn) return r;
     static AudioUnit lastU; static AudioStreamBasicDescription f; static BOOL ok;
     if (u != lastU) {
         lastU = u; UInt32 sz = sizeof f; memset(&f, 0, sizeof f);
@@ -1683,7 +1967,7 @@ static AURenderBlock RYRBGetter(id self, SEL _cmd) {
         if (r != noErr || bus != 1 || !io) return r;
         long long calls = ++gMicCallsU;
         if (calls <= 3 || calls % 2000 == 0) snprintf(gMicLast, sizeof gMicLast, "frames=%u buffers=%u b0: ch=%u bytes=%u data=%d have=%d inferred=%d", (unsigned)n, (unsigned)io->mNumberBuffers, io->mNumberBuffers ? (unsigned)io->mBuffers[0].mNumberChannels : 0, io->mNumberBuffers ? (unsigned)io->mBuffers[0].mDataByteSize : 0, io->mNumberBuffers ? io->mBuffers[0].mData != NULL : 0, cx->have, cx->inferred);
-        if (!RY_FX_ON && !gMonOn) return r;
+        if (!RY_FX_ON && !gMonOn && !gRecOn) return r;
         AudioStreamBasicDescription f;
         if (cx->have) f = cx->f;
         else {
@@ -1739,7 +2023,7 @@ static void RYTapInstall(id self, SEL _cmd, AVAudioNodeBus bus, AVAudioFrameCoun
     RYTapBlock w = blk;
     if (blk && [self isKindOfClass:[AVAudioInputNode class]]) {
         gMicTapInst++;
-        w = [^(AVAudioPCMBuffer *b, AVAudioTime *t) { gMicCallsT++; if (RY_FX_ON || gMonOn) RYTapProcess(b); blk(b, t); } copy];
+        w = [^(AVAudioPCMBuffer *b, AVAudioTime *t) { gMicCallsT++; if (RY_FX_ON || gMonOn || gRecOn) RYTapProcess(b); blk(b, t); } copy];
     }
     orig_tap(self, _cmd, bus, size, fmt, w);
 }
@@ -1805,26 +2089,153 @@ static void RYMicLoad(void) {
     dispatch_async(dispatch_get_main_queue(), ^{ double r = AVAudioSession.sharedInstance.sampleRate; if (r > 0) gMicHWRate = r; });
     gMicOn = [CF(@"micOn", @NO) boolValue]; gMicPreset = [CF(@"micPreset", @0) intValue]; gMicSemi = [CF(@"micSemi", @0) floatValue];
     gMicMode = [CF(@"micMode", @0) intValue]; gMicEcho = [CF(@"micEcho", @0) floatValue]; gMicGain = [CF(@"micGain", @1) floatValue];
-    gMicDist = [CF(@"micDist", @NO) boolValue]; gMicRev = [CF(@"micRev", @NO) boolValue]; gMicMute = 0; // never restore "on": always starts unmuted so it's never silently stuck
+    gMicDist = [CF(@"micDist", @NO) boolValue]; gMicMute = 0; // never restore "on": always starts unmuted so it's never silently stuck
+    gRevMic = [CF(@"revMic", @0) intValue]; gRevSong = [CF(@"revSong", @0) intValue];
     gStLoop = [CF(@"stLoop", @NO) boolValue]; gStVol = [CF(@"stVol", @1.0) floatValue]; gStMon = [CF(@"stMon", @YES) boolValue];
-    { NSArray *rc = CF(@"revCfg", nil); // the saved echo settings only count if they were saved with the current defaults (version 2); otherwise start from the Dragonfly values
-      if ([CF(@"revCfgVer", @0) intValue] == 2 && [rc isKindOfClass:NSArray.class] && rc.count == RV_N) for (int i = 0; i < RV_N; i++) gRv[i] = [rc[i] floatValue];
-      else { NSMutableArray *d = [NSMutableArray new]; for (int i = 0; i < RV_N; i++) { gRv[i] = kRvDef[i]; [d addObject:@(kRvDef[i])]; } CS(@"revCfg", d); CS(@"revCfgVer", @2); } }
+    for (int i = 0; i < RV_N; i++) gRv[i] = kRvDef[i]; // echo voicing is fixed (Haunted Cavern); only the amount is user-set
     gDistGain = powf(10.f, [CF(@"distDb", @60) floatValue] / 20.f); gDistOut = powf(10.f, [CF(@"distOutDb", @-3) floatValue] / 20.f); gDistGate = powf(10.f, [CF(@"distGateDb", @-55) floatValue] / 20.f);
     gIsoSess = [CF(@"isoSess", @NO) boolValue]; gIsoVP = [CF(@"isoVP", @NO) boolValue]; gIsoRTC = [CF(@"isoRTC", @NO) boolValue];
+    gEqOn = [CF(@"eqOn", @NO) boolValue]; gEqPre = [CF(@"eqPre", @0) floatValue];
+    { NSArray *ef = CF(@"eqF", nil), *eg = CF(@"eqG", nil), *eq = CF(@"eqQ", nil), *et = CF(@"eqT", nil);
+      BOOL ok = [CF(@"eqCfgVer", @0) intValue] == 2 && [ef isKindOfClass:NSArray.class] && [eg isKindOfClass:NSArray.class] && ef.count == RYEQ_N && eg.count == RYEQ_N;
+      BOOL okq = ok && [eq isKindOfClass:NSArray.class] && eq.count == RYEQ_N && [et isKindOfClass:NSArray.class] && et.count == RYEQ_N;
+      for (int i = 0; i < RYEQ_N; i++) { gEqF[i] = ok ? [ef[i] floatValue] : kEqF[i]; gEqG[i] = ok ? [eg[i] floatValue] : kEqG[i]; gEqQ[i] = okq ? [eq[i] floatValue] : 1.1f; gEqT[i] = okq ? [et[i] intValue] : 0; }
+      if (!ok) gEqOn = 0; gEqVer++; }
+    gNcOn = [CF(@"ncOn", @NO) boolValue]; gNcAmt = [CF(@"ncAmt", @0.2) floatValue]; gNrBgOn = [CF(@"nrBgOn", @NO) boolValue]; gNrBg = [CF(@"nrBg", @0) floatValue];
+    gNrImpOn = [CF(@"nrImpOn", @NO) boolValue]; gNrImp = [CF(@"nrImp", @0) floatValue]; gGateOn = [CF(@"gateOn", @NO) boolValue]; gGateThr = [CF(@"gateThr", @-56.3) floatValue];
+    gGateAuto = [CF(@"gateAuto", @NO) boolValue]; gCompOn = [CF(@"compOn", @NO) boolValue]; gCompLvl = [CF(@"compLvl", @1) floatValue];
 }
 static void RYMicSetOn(BOOL on) { gMicOn = on; CS(@"micOn", @(on)); }
 static void RYMicSetDist(BOOL on) { gMicDist = on; CS(@"micDist", @(on)); }
-static void RYMicSetRev(BOOL on) { gMicRev = on; CS(@"micRev", @(on)); }
+static void RYSetRevMic(int v) { if (v < 0) v = 0; if (v > 100) v = 100; gRevMic = v; CS(@"revMic", @(v)); }
+static void RYSetRevSong(int v) { if (v < 0) v = 0; if (v > 100) v = 100; gRevSong = v; CS(@"revSong", @(v)); }
 static void RYMicSetMute(BOOL on) { gMicMute = on; } // not persisted on purpose (see RYInit note)
-static void RYRevSave(void) { NSMutableArray *a = [NSMutableArray new]; for (int i = 0; i < RV_N; i++) [a addObject:@(gRv[i])]; CS(@"revCfg", a); CS(@"revCfgVer", @2); }
-static BOOL RYRevIsDefault(void) { for (int i = 0; i < RV_N; i++) if (fabsf(gRv[i] - kRvDef[i]) > 0.0005f) return NO; return YES; }
-static NSString *RYRevStateText(void) { return RYRevIsDefault() ? T(@"الافتراضي ✓", @"Default ✓") : T(@"معدّل", @"Changed"); }
 static void RYIsoSave(void) { CS(@"isoSess", @(gIsoSess != 0)); CS(@"isoVP", @(gIsoVP != 0)); CS(@"isoRTC", @(gIsoRTC != 0)); }
 static void RYMicApplyPreset(int i) {
     if (i < 0 || i >= RY_NPRESETS) return; const RYPreset *p = &kPresets[i];
     gMicPreset = i; gMicSemi = p->semi; gMicMode = p->mode; gMicEcho = p->echo;
     CS(@"micPreset", @(i)); CS(@"micSemi", @(p->semi)); CS(@"micMode", @(p->mode)); CS(@"micEcho", @(p->echo));
+}
+static void RYEqSave(void) {
+    NSMutableArray *f = [NSMutableArray new], *g = [NSMutableArray new], *q = [NSMutableArray new], *t = [NSMutableArray new];
+    for (int i = 0; i < RYEQ_N; i++) { [f addObject:@(gEqF[i])]; [g addObject:@(gEqG[i])]; [q addObject:@(gEqQ[i])]; [t addObject:@(gEqT[i])]; }
+    CS(@"eqF", f); CS(@"eqG", g); CS(@"eqQ", q); CS(@"eqT", t); CS(@"eqPre", @(gEqPre)); CS(@"eqCfgVer", @2);
+}
+static void RYEqSetOn(BOOL on) { gEqOn = on ? 1 : 0; gEqVer++; CS(@"eqOn", @(on)); }
+// presets: built-in + the ones saved by the owner (CF "eqUser": array of {n, f[], g[], q[], t[]}); a preset is always handled as such a dictionary
+static NSDictionary *RYEqDictFrom(const char *name, const float *f, const float *g, const float *q, const int *t) {
+    NSMutableArray *F = [NSMutableArray new], *G = [NSMutableArray new], *Q = [NSMutableArray new], *T_ = [NSMutableArray new];
+    for (int i = 0; i < RYEQ_N; i++) { [F addObject:@(f[i])]; [G addObject:@(g[i])]; [Q addObject:@(q[i])]; [T_ addObject:@(t[i])]; }
+    return @{@"n": [NSString stringWithUTF8String:name], @"f": F, @"g": G, @"q": Q, @"t": T_};
+}
+static NSArray<NSDictionary *> *RYEqAllPresets(void) {
+    NSMutableArray *a = [NSMutableArray new];
+    for (int i = 0; i < RY_NEQP; i++) [a addObject:RYEqDictFrom(kEqPresets[i].name, kEqPresets[i].f, kEqPresets[i].g, kEqPresets[i].q, kEqPresets[i].t)];
+    NSArray *u = CF(@"eqUser", nil); if ([u isKindOfClass:NSArray.class]) for (id d in u) if ([d isKindOfClass:NSDictionary.class] && [d[@"n"] isKindOfClass:NSString.class]) [a addObject:d];
+    return a;
+}
+static BOOL RYEqIsBuiltin(NSString *n) { for (int i = 0; i < RY_NEQP; i++) if ([n isEqualToString:[NSString stringWithUTF8String:kEqPresets[i].name]]) return YES; return NO; }
+static void RYEqApplyDict(NSDictionary *d) {
+    NSArray *f = d[@"f"], *g = d[@"g"], *q = d[@"q"], *t = d[@"t"];
+    if (![f isKindOfClass:NSArray.class] || ![g isKindOfClass:NSArray.class] || f.count != RYEQ_N || g.count != RYEQ_N) return;
+    for (int i = 0; i < RYEQ_N; i++) {
+        gEqF[i] = [f[i] floatValue]; gEqG[i] = [g[i] floatValue];
+        gEqQ[i] = ([q isKindOfClass:NSArray.class] && q.count == RYEQ_N) ? [q[i] floatValue] : 1.1f; gEqT[i] = ([t isKindOfClass:NSArray.class] && t.count == RYEQ_N) ? [t[i] intValue] : 0;
+    }
+    gEqPre = 0; gEqOn = 1; gEqVer++; CS(@"eqOn", @YES); CS(@"eqName", d[@"n"] ?: @"");
+    RYEqSave();
+}
+static void RYEqReset(void) { RYEqApplyDict(RYEqAllPresets().firstObject); gEqOn = 0; CS(@"eqOn", @NO); }
+static void RYEqSaveUser(NSString *name) {
+    if (!name.length) return;
+    NSMutableArray *F = [NSMutableArray new], *G = [NSMutableArray new], *Q = [NSMutableArray new], *T_ = [NSMutableArray new];
+    for (int i = 0; i < RYEQ_N; i++) { [F addObject:@(gEqF[i])]; [G addObject:@(gEqG[i])]; [Q addObject:@(gEqQ[i])]; [T_ addObject:@(gEqT[i])]; }
+    NSMutableArray *u = [NSMutableArray new]; NSArray *old = CF(@"eqUser", nil);
+    if ([old isKindOfClass:NSArray.class]) for (NSDictionary *d in old) if (![d[@"n"] isEqual:name]) [u addObject:d];
+    [u addObject:@{@"n": name, @"f": F, @"g": G, @"q": Q, @"t": T_}]; CS(@"eqUser", u); CS(@"eqName", name);
+}
+static void RYEqDeleteUser(NSString *name) {
+    NSMutableArray *u = [NSMutableArray new]; NSArray *old = CF(@"eqUser", nil);
+    if ([old isKindOfClass:NSArray.class]) for (NSDictionary *d in old) if (![d[@"n"] isEqual:name]) [u addObject:d];
+    CS(@"eqUser", u);
+    NSMutableArray *fv = [NSMutableArray new]; NSArray *fo = CF(@"eqFav", nil); if ([fo isKindOfClass:NSArray.class]) for (NSString *n in fo) if (![n isEqual:name]) [fv addObject:n]; CS(@"eqFav", fv);
+}
+// ---- Sonar (SteelSeries) import. The link is "...import?url=<base64 of https://community-configs.steelseriescdn.com/v1/<id>>" (or that address itself). The config JSON is read tolerantly:
+// the biggest group of sibling objects that carry a frequency and a gain is taken as the equalizer (Q and shelf types are read when present).
+static NSString *RYB64Dec(NSString *s) {
+    s = [[s stringByReplacingOccurrencesOfString:@"-" withString:@"+"] stringByReplacingOccurrencesOfString:@"_" withString:@"/"];
+    while (s.length % 4) s = [s stringByAppendingString:@"="];
+    NSData *d = [[NSData alloc] initWithBase64EncodedString:s options:0]; return d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
+}
+static NSDictionary *RYSonarBand(id n) {
+    if (![n isKindOfClass:NSDictionary.class]) return nil;
+    NSNumber *f = nil, *g = nil, *q = nil; NSString *ty = nil; BOOL en = YES;
+    for (NSString *k0 in (NSDictionary *)n) {
+        NSString *k = k0.lowercaseString; id v = ((NSDictionary *)n)[k0];
+        if ([v isKindOfClass:NSNumber.class]) {
+            if ([k isEqualToString:@"frequency"] || [k isEqualToString:@"freq"] || [k isEqualToString:@"hz"] || [k isEqualToString:@"f"]) f = v;
+            else if ([k isEqualToString:@"gain"] || [k isEqualToString:@"gaindb"] || [k isEqualToString:@"gain_db"]) g = v;
+            else if ([k isEqualToString:@"q"] || [k isEqualToString:@"qfactor"] || [k isEqualToString:@"q_factor"] || [k isEqualToString:@"bandwidth"]) q = v;
+            else if ([k isEqualToString:@"enabled"] || [k isEqualToString:@"enable"] || [k isEqualToString:@"active"]) en = [v boolValue];
+        } else if ([v isKindOfClass:NSString.class] && ([k isEqualToString:@"type"] || [k isEqualToString:@"filtertype"] || [k isEqualToString:@"filter_type"])) ty = ((NSString *)v).lowercaseString;
+    }
+    if (!f || !g) return nil;
+    int t = 0; if ([ty containsString:@"low"] && [ty containsString:@"shelf"]) t = 1; else if ([ty containsString:@"high"] && [ty containsString:@"shelf"]) t = 2;
+    return @{@"f": f, @"g": en ? g : @0, @"q": q && q.floatValue > 0.1 ? q : @1.1, @"t": @(t)};
+}
+static void RYSonarWalk(id n, NSMutableArray *groups) {
+    NSArray *kids = [n isKindOfClass:NSDictionary.class] ? [(NSDictionary *)n allValues] : ([n isKindOfClass:NSArray.class] ? n : nil);
+    if (!kids) return;
+    NSMutableArray *g = [NSMutableArray new]; for (id k in kids) { NSDictionary *b = RYSonarBand(k); if (b) [g addObject:b]; }
+    if (g.count) [groups addObject:g];
+    if ([n isKindOfClass:NSDictionary.class]) {   // parallel arrays: {"frequencies":[..], "gains":[..]}
+        NSArray *fa = nil, *ga = nil, *qa = nil;
+        for (NSString *k0 in (NSDictionary *)n) { NSString *k = k0.lowercaseString; id v = ((NSDictionary *)n)[k0]; if (![v isKindOfClass:NSArray.class] || ![[(NSArray *)v firstObject] isKindOfClass:NSNumber.class]) continue;
+            if ([k hasPrefix:@"freq"]) fa = v; else if ([k hasPrefix:@"gain"]) ga = v; else if ([k isEqualToString:@"q"] || [k hasPrefix:@"qf"] || [k hasPrefix:@"qs"]) qa = v; }
+        if (fa && ga && fa.count == ga.count) { NSMutableArray *pg = [NSMutableArray new]; for (NSUInteger i = 0; i < fa.count; i++) [pg addObject:@{@"f": fa[i], @"g": ga[i], @"q": (qa && qa.count == fa.count) ? qa[i] : @1.1, @"t": @0}]; [groups addObject:pg]; }
+    }
+    for (id k in kids) RYSonarWalk(k, groups);
+}
+static NSDictionary *RYSonarParse(id root, NSString *fallbackName) {
+    NSMutableArray *groups = [NSMutableArray new]; RYSonarWalk(root, groups);
+    NSArray *best = nil; for (NSArray *g in groups) if (!best || g.count > best.count) best = g;
+    if (!best.count) return nil;
+    NSMutableArray *bs = [best mutableCopy];
+    while (bs.count > RYEQ_N) { NSUInteger wi = 0; float w = 1e9f; for (NSUInteger i = 0; i < bs.count; i++) { float a = fabsf([bs[i][@"g"] floatValue]); if (a < w) { w = a; wi = i; } } [bs removeObjectAtIndex:wi]; }
+    [bs sortUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) { return [x[@"f"] compare:y[@"f"]]; }];
+    NSMutableArray *F = [NSMutableArray new], *G = [NSMutableArray new], *Q = [NSMutableArray new], *T_ = [NSMutableArray new];
+    for (NSDictionary *b in bs) { float f = fmaxf(20.f, fminf(20000.f, [b[@"f"] floatValue])); [F addObject:@(f)]; [G addObject:@(fmaxf(-12.f, fminf(12.f, [b[@"g"] floatValue])))]; [Q addObject:b[@"q"]]; [T_ addObject:b[@"t"]]; }
+    for (int i = (int)F.count; i < RYEQ_N; i++) {   // fewer than 10 bands: the rest sit flat in the gaps
+        float f = kEqF[i]; [F addObject:@(f)]; [G addObject:@0]; [Q addObject:@1.1]; [T_ addObject:@0];
+    }
+    NSMutableArray *idx = [NSMutableArray new]; for (int i = 0; i < RYEQ_N; i++) [idx addObject:@(i)];
+    [idx sortUsingComparator:^NSComparisonResult(NSNumber *x, NSNumber *y) { return [F[x.intValue] compare:F[y.intValue]]; }];
+    NSMutableArray *F2 = [NSMutableArray new], *G2 = [NSMutableArray new], *Q2 = [NSMutableArray new], *T2 = [NSMutableArray new];
+    for (NSNumber *i in idx) { [F2 addObject:F[i.intValue]]; [G2 addObject:G[i.intValue]]; [Q2 addObject:Q[i.intValue]]; [T2 addObject:T_[i.intValue]]; }
+    NSString *nm = [root isKindOfClass:NSDictionary.class] && [root[@"name"] isKindOfClass:NSString.class] && [root[@"name"] length] ? root[@"name"] : fallbackName;
+    return @{@"n": nm, @"f": F2, @"g": G2, @"q": Q2, @"t": T2};
+}
+static void RYEqImportLink(NSString *link, NSString *forcedName, void (^done)(NSString *err, NSString *name)) {
+    NSString *t = [link stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet], *target = nil;
+    NSURLComponents *uc = [NSURLComponents componentsWithString:t];
+    for (NSURLQueryItem *qi in uc.queryItems) if ([qi.name isEqualToString:@"url"] && qi.value.length) { target = qi.value; if (![target hasPrefix:@"http"]) target = RYB64Dec(target); }
+    if (!target && [t hasPrefix:@"http"]) target = t;
+    if (!target && t.length > 20 && ![t containsString:@" "]) target = RYB64Dec(t);
+    NSURL *u = target ? [NSURL URLWithString:target] : nil;
+    if (!u || ![u.scheme isEqualToString:@"https"] || ![u.host hasSuffix:@"steelseriescdn.com"]) { done(T(@"الرابط غير صحيح", @"Invalid link"), nil); return; }
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSString *msg = nil, *nm = nil;
+        if (!data.length || err) msg = T(@"تعذر تحميل الإعداد", @"Download failed");
+        else {
+            id j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            NSDictionary *p = j ? RYSonarParse(j, T(@"استيراد", @"Imported")) : nil;
+            if (!p) msg = T(@"ما لقيت إيكولايزر بالإعداد", @"No equalizer found in the config");
+            else { NSString *base = forcedName.length ? forcedName : p[@"n"], *use = base; int k = 2; while (RYEqIsBuiltin(use)) use = [NSString stringWithFormat:@"%@ %d", base, k++];
+                   NSMutableDictionary *m = [p mutableCopy]; m[@"n"] = use; RYEqApplyDict(m); RYEqSaveUser(use); nm = use; }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ done(msg, nm); });
+    }];
+    [task resume];
 }
 static NSString *RYMicStatus(void) {
     long long calls = gMicCallsA + gMicCallsU + gMicCallsT;
@@ -1839,7 +2250,7 @@ static NSString *RYMicStatus2(void) {
 }
 static NSString *RYMicReport(void) {
     return [NSString stringWithFormat:@"mic voice changer\non=%d preset=%d semi=%.1f mode=%d echo=%.2f gain=%.2f dist=%d reverb=%d monitor=%d\nroute A (AudioUnitRender bus 1): calls=%lld, images rebound=%d\nroute U (AUAudioUnit renderBlock): calls=%lld, blocks wrapped=%d\nroute T (AVAudioEngine input tap): calls=%lld, taps installed=%d\nframes processed=%lld (skipped calls=%lld)\nformat=%s\nlast buffer: %s\nhw sample rate=%.0f\nisolation removal: session=%d (forced %lld) vpio=%d (bypassed %lld, failed %lld, engine %lld) webrtc=%d (rewritten %lld)\n",
-        gMicOn, gMicPreset, gMicSemi, gMicMode, gMicEcho, gMicGain, gMicDist, gMicRev, gMonOn, gMicCallsA, gMicRebound, gMicCallsU, gMicWrapped, gMicCallsT, gMicTapInst, (long long)gMicProc, (long long)gMicSkip, gMicFmt, gMicLast, gMicHWRate, gIsoSess, gIsoSessN, gIsoVP, gIsoVPN, gIsoVPFail, gIsoEngN, gIsoRTC, gIsoRTCN];
+        gMicOn, gMicPreset, gMicSemi, gMicMode, gMicEcho, gMicGain, gMicDist, gRevMic, gMonOn, gMicCallsA, gMicRebound, gMicCallsU, gMicWrapped, gMicCallsT, gMicTapInst, (long long)gMicProc, (long long)gMicSkip, gMicFmt, gMicLast, gMicHWRate, gIsoSess, gIsoSessN, gIsoVP, gIsoVPN, gIsoVPFail, gIsoEngN, gIsoRTC, gIsoRTCN];
 }
 
 // minimal symbol-pointer rebinding (same idea as fishhook)
@@ -1883,6 +2294,7 @@ static void RYRebindImage(const struct mach_header *mh, intptr_t slide) {
                 else if (strcmp(nm, "_sqlite3_step") == 0) { rep = (void *)RYStep; save = (void **)&orig_step; }
                 else if (strcmp(nm, "_AudioUnitInitialize") == 0) { rep = (void *)RYAUInit; save = (void **)&orig_auinit; }
                 else if (strcmp(nm, "_AudioOutputUnitStart") == 0) { rep = (void *)RYAUStart; save = (void **)&orig_austart; }
+                else if (strcmp(nm, "_AudioUnitSetProperty") == 0) { rep = (void *)RYAUSetProp; save = (void **)&orig_ausetprop; }
                 else if (strcmp(nm, "_AudioUnitRender") == 0) { rep = (void *)RYAURender; save = (void **)&orig_aurender; if (slots[k] != rep) gMicRebound++; }
                 else continue;
                 if (slots[k] == rep) continue;
@@ -2142,6 +2554,131 @@ static NSString *RYReport(void) {
     return o;
 }
 
+#pragma mark - Cat (oneko): a small cat runs to wherever you tap on the screen. One switch in the Cat tab, off = gone.
+static const void *kRYCatTap = &kRYCatTap;
+@interface RYCatView : UIView @property (nonatomic) CGFloat phase; @property (nonatomic) int facing, mode; @property (nonatomic) BOOL blink; @end
+@implementation RYCatView
+- (instancetype)initWithFrame:(CGRect)f { self = [super initWithFrame:f]; self.opaque = NO; self.backgroundColor = UIColor.clearColor; self.userInteractionEnabled = NO; self.facing = 1; return self; }
+- (void)drawRect:(CGRect)r {
+    CGContextRef c = UIGraphicsGetCurrentContext(); if (!c) return;
+    if (self.facing < 0) { CGContextTranslateCTM(c, self.bounds.size.width, 0); CGContextScaleCTM(c, -1, 1); }
+    UIColor *fur = [UIColor colorWithWhite:0.97 alpha:1], *ink = [UIColor colorWithWhite:0.12 alpha:1], *pink = [UIColor colorWithRed:1 green:0.6 blue:0.7 alpha:1];
+    int mode = self.mode; CGFloat ph = self.phase; BOOL shut = mode == 2 || self.blink; UIBezierPath *p;
+    CGFloat wag = (CGFloat)sin(ph * (mode == 0 ? 0.7 : 0.25)) * 4;
+    p = [UIBezierPath bezierPath]; p.lineCapStyle = kCGLineCapRound;
+    if (mode == 2) { [p moveToPoint:CGPointMake(10, 30)]; [p addQuadCurveToPoint:CGPointMake(32, 37) controlPoint:CGPointMake(14, 39)]; }
+    else { [p moveToPoint:CGPointMake(10, 24)]; [p addQuadCurveToPoint:CGPointMake(4 + wag * 0.3, 8) controlPoint:CGPointMake(-2 + wag, 18)]; }
+    p.lineWidth = 5; [ink setStroke]; [p stroke]; p.lineWidth = 2.8; [fur setStroke]; [p stroke];
+    [ink setStroke]; CGContextSetLineWidth(c, 1.5); CGContextSetLineJoin(c, kCGLineJoinRound); CGContextSetLineCap(c, kCGLineCapRound);
+    if (mode != 2) {
+        CGFloat xs[4] = {12, 18, 29, 35};
+        for (int i = 0; i < 4; i++) {
+            CGFloat sw = mode == 0 ? (CGFloat)sin(ph + (i % 2) * M_PI) * 3 : 0;
+            UIBezierPath *l = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(xs[i] - 2.5 + sw, 27, 5, 9) cornerRadius:2.5]; [fur setFill]; [l fill]; [ink setStroke]; [l stroke];
+        }
+    }
+    UIBezierPath *body = [UIBezierPath bezierPathWithOvalInRect:mode == 2 ? CGRectMake(6, 22, 38, 14) : CGRectMake(8, 16, 34, 16)]; [fur setFill]; [body fill]; [ink setStroke]; [body stroke];
+    CGPoint hc = mode == 2 ? CGPointMake(38, 28) : CGPointMake(41, 17);
+    UIBezierPath *ears = [UIBezierPath bezierPath];
+    [ears moveToPoint:CGPointMake(hc.x - 8, hc.y - 3)]; [ears addLineToPoint:CGPointMake(hc.x - 6, hc.y - 13)]; [ears addLineToPoint:CGPointMake(hc.x - 1, hc.y - 8)];
+    [ears moveToPoint:CGPointMake(hc.x + 1, hc.y - 8)]; [ears addLineToPoint:CGPointMake(hc.x + 6, hc.y - 13)]; [ears addLineToPoint:CGPointMake(hc.x + 8, hc.y - 3)];
+    [fur setFill]; [ears fill]; [ink setStroke]; [ears stroke];
+    UIBezierPath *head = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(hc.x - 9, hc.y - 8.5, 18, 17)]; [fur setFill]; [head fill]; [ink setStroke]; [head stroke];
+    if (shut) { UIBezierPath *e = [UIBezierPath bezierPath]; [e moveToPoint:CGPointMake(hc.x - 5, hc.y - 1)]; [e addLineToPoint:CGPointMake(hc.x - 1.5, hc.y - 1)]; [e moveToPoint:CGPointMake(hc.x + 2, hc.y - 1)]; [e addLineToPoint:CGPointMake(hc.x + 5.5, hc.y - 1)]; e.lineWidth = 1.4; [ink setStroke]; [e stroke]; }
+    else { [ink setFill]; [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(hc.x - 4.5, hc.y - 2.5, 3, 3.4)] fill]; [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(hc.x + 2.5, hc.y - 2.5, 3, 3.4)] fill]; }
+    [pink setFill]; [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(hc.x - 0.2, hc.y + 2, 3, 2.4)] fill];
+    UIBezierPath *w = [UIBezierPath bezierPath]; w.lineWidth = 0.8;
+    [w moveToPoint:CGPointMake(hc.x + 6, hc.y + 3)]; [w addLineToPoint:CGPointMake(hc.x + 13, hc.y + 1)]; [w moveToPoint:CGPointMake(hc.x + 6, hc.y + 4.5)]; [w addLineToPoint:CGPointMake(hc.x + 13, hc.y + 5.5)];
+    [ink setStroke]; [w stroke];
+}
+@end
+
+@interface RYCatWindow : UIWindow @end
+@implementation RYCatWindow
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e { return nil; }
+- (BOOL)canBecomeKeyWindow { return NO; }
+@end
+
+@interface RYCatCtl : NSObject <UIGestureRecognizerDelegate>
+@property (nonatomic, strong) RYCatWindow *win; @property (nonatomic, strong) RYCatView *cat; @property (nonatomic, strong) CADisplayLink *link;
+@property (nonatomic) CGPoint pos, target; @property (nonatomic) BOOL moving; @property (nonatomic) CFTimeInterval last, idleSince; @property (nonatomic) long key;
+@property (nonatomic, strong) NSHashTable *taps;
++ (instancetype)shared; - (void)ensure; - (void)stop;
+@end
+@implementation RYCatCtl
++ (instancetype)shared { static RYCatCtl *c; static dispatch_once_t t; dispatch_once(&t, ^{ c = [RYCatCtl new]; c.taps = [NSHashTable weakObjectsHashTable]; }); return c; }
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)o { return YES; }
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)t { return YES; }
+- (void)tapped:(UITapGestureRecognizer *)g {
+    if (!self.win || g.state != UIGestureRecognizerStateRecognized || ![g.view isKindOfClass:UIWindow.class]) return;
+    CGPoint p = [(UIWindow *)g.view convertPoint:[g locationInView:g.view] toWindow:self.win];
+    self.target = p; self.moving = YES; self.link.preferredFramesPerSecond = 30;
+}
+- (void)ensure {
+    if (!self.win) {
+        UIWindowScene *sc = nil;
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class] && s.activationState == UISceneActivationStateForegroundActive) { sc = (UIWindowScene *)s; break; }
+        if (!sc) return;
+        self.win = [[RYCatWindow alloc] initWithWindowScene:sc]; self.win.windowLevel = UIWindowLevelAlert + 40; self.win.backgroundColor = UIColor.clearColor; self.win.userInteractionEnabled = NO;
+        UIViewController *root = [UIViewController new]; root.view.backgroundColor = UIColor.clearColor; root.view.userInteractionEnabled = NO; self.win.rootViewController = root; self.win.hidden = NO;
+        self.cat = [[RYCatView alloc] initWithFrame:CGRectMake(0, 0, 52, 40)]; [root.view addSubview:self.cat];
+        CGSize z = self.win.bounds.size; self.pos = CGPointMake(z.width - 60, z.height * 0.72); self.target = self.pos; self.moving = NO; self.idleSince = CACurrentMediaTime(); self.last = 0; self.key = -1;
+        self.cat.center = self.pos;
+        self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(step:)]; self.link.preferredFramesPerSecond = 10; [self.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    }
+    for (UIWindow *w in RYAppWindows()) {                               // a tap anywhere in the app, without touching its own touch handling
+        if (objc_getAssociatedObject(w, kRYCatTap)) continue;
+        UITapGestureRecognizer *t = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tapped:)];
+        t.cancelsTouchesInView = NO; t.delaysTouchesBegan = NO; t.delaysTouchesEnded = NO; t.delegate = self;
+        [w addGestureRecognizer:t]; objc_setAssociatedObject(w, kRYCatTap, t, OBJC_ASSOCIATION_RETAIN_NONATOMIC); [self.taps addObject:t];
+    }
+}
+- (void)step:(CADisplayLink *)l {
+    CFTimeInterval now = CACurrentMediaTime(), dt = self.last ? MIN(now - self.last, 0.05) : 0.016; self.last = now;
+    if (self.moving) {
+        CGFloat dx = self.target.x - self.pos.x, dy = self.target.y - self.pos.y, d = (CGFloat)sqrt(dx * dx + dy * dy);
+        if (d <= 26) { self.moving = NO; self.idleSince = now; self.link.preferredFramesPerSecond = 10; }
+        else {
+            CGFloat st = MIN(170 * (CGFloat)dt, d - 25); self.pos = CGPointMake(self.pos.x + dx / d * st, self.pos.y + dy / d * st);
+            if (fabs(dx) > 2) self.cat.facing = dx >= 0 ? 1 : -1; self.cat.mode = 0; self.cat.phase += (CGFloat)dt * 14;
+        }
+    }
+    if (!self.moving) {
+        CFTimeInterval t = now - self.idleSince; self.cat.mode = t > 12 ? 2 : 1; self.cat.phase += (CGFloat)dt * 3;
+        self.cat.blink = self.cat.mode == 1 && fmod(now, 3.4) < 0.16;
+    }
+    CGSize z = self.win.bounds.size; self.pos = CGPointMake(MIN(MAX(self.pos.x, 26), z.width - 26), MIN(MAX(self.pos.y, 20), z.height - 20)); self.cat.center = self.pos;
+    long k = self.cat.mode * 100000L + (self.cat.facing > 0 ? 1 : 0) * 10000L + (long)(self.cat.phase * (self.cat.mode == 0 ? 0.9 : 0.4)) % 1000 + (self.cat.blink ? 5000 : 0);
+    if (k != self.key) { self.key = k; [self.cat setNeedsDisplay]; }
+}
+- (void)stop {
+    [self.link invalidate]; self.link = nil;
+    for (UIWindow *w in RYAppWindows()) { UIGestureRecognizer *t = objc_getAssociatedObject(w, kRYCatTap); if (t) { [w removeGestureRecognizer:t]; objc_setAssociatedObject(w, kRYCatTap, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); } }
+    self.win.hidden = YES; self.win = nil; self.cat = nil;
+}
+@end
+static void RYCatTick(void) {
+    BOOL want = !RYLocked() && [CF(@"cat", @YES) boolValue]; RYCatCtl *c = [RYCatCtl shared];
+    if (want) [c ensure]; else if (c.win) [c stop];
+}
+static void RYCatSet(BOOL on) { CS(@"cat", @(on)); RYCatTick(); }
+
+static UIView *RYSw(NSString *title, BOOL on, UIColor *tint, void (^chg)(BOOL)) {
+    UISwitch *sw = [UISwitch new]; sw.on = on; sw.onTintColor = tint ?: RYAccent(); __weak UISwitch *w = sw;
+    [sw addAction:[UIAction actionWithHandler:^(UIAction *a) { if (w && chg) chg(w.on); }] forControlEvents:UIControlEventValueChanged];
+    UILabel *l = RYLabel(title, 15, UIFontWeightSemibold, nil); [l setContentHuggingPriority:1 forAxis:UILayoutConstraintAxisHorizontal];
+    return RYHStack(@[l, sw], 12);
+}
+static UIView *RYSl(NSString *lo, NSString *hi, NSString *unit, float mn, float mx, float val, int dec, BOOL enabled, void (^chg)(float)) {
+    UISlider *s = [UISlider new]; s.minimumValue = mn; s.maximumValue = mx; s.value = val; s.minimumTrackTintColor = RYAccent(); s.enabled = enabled;
+    UILabel *l = RYLabel(unit.length ? [NSString stringWithFormat:@"%.*f %@", dec, val, unit] : [NSString stringWithFormat:@"%.*f", dec, val], 13, UIFontWeightMedium, RY_MUTED); l.numberOfLines = 1;
+    [l.widthAnchor constraintEqualToConstant:74].active = YES; l.textAlignment = NSTextAlignmentCenter;
+    __weak UISlider *ws = s; __weak UILabel *wl = l;
+    [s addAction:[UIAction actionWithHandler:^(UIAction *a) { if (!ws) return; float v = ws.value; wl.text = unit.length ? [NSString stringWithFormat:@"%.*f %@", dec, v, unit] : [NSString stringWithFormat:@"%.*f", dec, v]; if (chg) chg(v); }] forControlEvents:UIControlEventTouchDragInside | UIControlEventValueChanged];
+    NSMutableArray *row = [NSMutableArray new]; if (lo.length) [row addObject:RYLabel(lo, 12, UIFontWeightRegular, RY_MUTED)]; [row addObject:s]; if (hi.length) [row addObject:RYLabel(hi, 12, UIFontWeightRegular, RY_MUTED)]; [row addObject:l];
+    UIStackView *h = RYHStack(row, 8); h.alpha = enabled ? 1 : 0.4; return h;
+}
+
 #pragma mark - Window / root
 
 @interface RYWindow : UIWindow @end
@@ -2215,6 +2752,87 @@ static void RYMsgLoopSet(BOOL on) {
     if (on) { gMsgIdx = 0; RYMsgLoopStep(gMsgGen); }
 }
 
+// magnitude (dB) of one peaking band at frequency f, for drawing the response curve (sample rate 48 kHz)
+static double RYEqBandDb(int type, float fc, float g, float q, double f) {
+    double o[5]; if (!RYEqCoef(type, fc, g, q, 48000.0, o)) return 0;
+    double b0 = o[0], b1 = o[1], b2 = o[2], a1 = o[3], a2 = o[4];
+    double w = 2.0 * M_PI * f / 48000.0, c1 = cos(w), c2 = cos(2 * w);
+    double num = b0 * b0 + b1 * b1 + b2 * b2 + 2 * (b0 * b1 + b1 * b2) * c1 + 2 * b0 * b2 * c2;
+    double den = 1 + a1 * a1 + a2 * a2 + 2 * (a1 + a1 * a2) * c1 + 2 * a2 * c2;
+    return den > 0 && num > 0 ? 10.0 * log10(num / den) : 0;
+}
+@interface RYEQView : UIControl
+@property (nonatomic, copy) void (^onLive)(int band);
+@property (nonatomic, copy) void (^onEnd)(void);
+@property (nonatomic) BOOL editing;   // dots move only while the owner has pressed the edit button
+@end
+@implementation RYEQView { int _sel; }
+- (instancetype)initWithFrame:(CGRect)f {
+    self = [super initWithFrame:f];
+    if (self) { self.backgroundColor = [UIColor colorWithRed:0.12 green:0.13 blue:0.16 alpha:1]; self.layer.cornerRadius = 10; self.clipsToBounds = YES; _sel = -1; }
+    return self;
+}
+- (CGRect)plot { return CGRectMake(36, 8, self.bounds.size.width - 44, self.bounds.size.height - 26); }
+- (CGFloat)xFor:(double)f { CGRect p = [self plot]; return p.origin.x + p.size.width * (log10(f / 20.0) / 3.0); }
+- (double)fFor:(CGFloat)x { CGRect p = [self plot]; return 20.0 * pow(10.0, 3.0 * (x - p.origin.x) / p.size.width); }
+- (CGFloat)yFor:(double)g { CGRect p = [self plot]; return p.origin.y + p.size.height * (0.5 - g / 24.0); }
+- (double)gFor:(CGFloat)y { CGRect p = [self plot]; return (0.5 - (y - p.origin.y) / p.size.height) * 24.0; }
+- (int)nearest:(CGPoint)pt {
+    int best = -1; CGFloat bd = 1e9;
+    for (int i = 0; i < RYEQ_N; i++) { CGFloat dx = [self xFor:gEqF[i]] - pt.x, dy = [self yFor:gEqG[i]] - pt.y, d = sqrt(dx * dx + dy * dy); if (d < bd) { bd = d; best = i; } }
+    return best;
+}
+- (UIColor *)dotColor:(int)i {
+    static NSArray *c; static dispatch_once_t o;
+    dispatch_once(&o, ^{ c = @[[UIColor colorWithRed:.62 green:.33 blue:.95 alpha:1], [UIColor colorWithRed:.31 green:.40 blue:.98 alpha:1], [UIColor colorWithRed:1 green:.31 blue:.35 alpha:1], [UIColor colorWithRed:1 green:.45 blue:.30 alpha:1], [UIColor colorWithRed:1 green:.64 blue:.18 alpha:1], [UIColor colorWithRed:.70 green:.95 blue:.15 alpha:1], [UIColor colorWithRed:.05 green:.85 blue:.70 alpha:1], [UIColor colorWithRed:1 green:.25 blue:.60 alpha:1], [UIColor colorWithRed:.10 green:.90 blue:.95 alpha:1], [UIColor colorWithRed:.15 green:.65 blue:1 alpha:1]]; });
+    return c[i % 10];
+}
+- (void)drawRect:(CGRect)r {
+    CGContextRef g = UIGraphicsGetCurrentContext(); CGRect p = [self plot];
+    NSDictionary *at = @{NSFontAttributeName: [UIFont systemFontOfSize:9], NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.5]};
+    CGContextSetLineWidth(g, 1);
+    for (NSNumber *f in @[@20, @50, @100, @200, @500, @1000, @2000, @5000, @10000, @20000]) {
+        CGFloat x = [self xFor:f.doubleValue]; CGContextSetStrokeColorWithColor(g, [UIColor colorWithWhite:1 alpha:0.07].CGColor);
+        CGContextMoveToPoint(g, x, p.origin.y); CGContextAddLineToPoint(g, x, CGRectGetMaxY(p)); CGContextStrokePath(g);
+        double v = f.doubleValue; NSString *t = v >= 1000 ? [NSString stringWithFormat:@"%gk", v / 1000] : [NSString stringWithFormat:@"%g", v];
+        [t drawAtPoint:CGPointMake(x - 6, CGRectGetMaxY(p) + 4) withAttributes:at];
+    }
+    for (NSNumber *d in @[@12, @6, @0, @-6, @-12]) {
+        CGFloat y = [self yFor:d.doubleValue]; CGContextSetStrokeColorWithColor(g, [UIColor colorWithWhite:1 alpha:d.intValue == 0 ? 0.18 : 0.07].CGColor);
+        CGContextMoveToPoint(g, p.origin.x, y); CGContextAddLineToPoint(g, CGRectGetMaxX(p), y); CGContextStrokePath(g);
+        [[NSString stringWithFormat:@"%+d", d.intValue] drawAtPoint:CGPointMake(6, y - 5) withAttributes:at];
+    }
+    CGContextSaveGState(g); CGContextClipToRect(g, p);
+    CGContextSetStrokeColorWithColor(g, [UIColor colorWithWhite:1 alpha:gEqOn ? 0.95 : 0.4].CGColor); CGContextSetLineWidth(g, 1.4);
+    for (CGFloat x = p.origin.x; x <= CGRectGetMaxX(p); x += 2) {
+        double f = [self fFor:x], db = 0; for (int i = 0; i < RYEQ_N; i++) db += RYEqBandDb(gEqT[i], gEqF[i], gEqG[i], gEqQ[i], f);
+        db += gEqPre; CGFloat y = [self yFor:MAX(-18, MIN(18, db))];
+        if (x == p.origin.x) CGContextMoveToPoint(g, x, y); else CGContextAddLineToPoint(g, x, y);
+    }
+    CGContextStrokePath(g); CGContextRestoreGState(g);
+    for (int i = 0; i < RYEQ_N; i++) {
+        CGPoint c = CGPointMake([self xFor:gEqF[i]], [self yFor:gEqG[i]]); CGFloat rad = (i == _sel) ? 8 : 5.5;
+        CGContextSetFillColorWithColor(g, [self dotColor:i].CGColor); CGContextFillEllipseInRect(g, CGRectMake(c.x - rad, c.y - rad, rad * 2, rad * 2));
+        if (i == _sel) { CGContextSetStrokeColorWithColor(g, UIColor.whiteColor.CGColor); CGContextSetLineWidth(g, 2); CGContextStrokeEllipseInRect(g, CGRectMake(c.x - rad, c.y - rad, rad * 2, rad * 2)); }
+    }
+}
+- (BOOL)beginTrackingWithTouch:(UITouch *)t withEvent:(UIEvent *)e {
+    if (!self.editing) return NO;
+    _sel = [self nearest:[t locationInView:self]]; if (_sel < 0) return NO;
+    [self setNeedsDisplay]; if (self.onLive) self.onLive(_sel); return YES;
+}
+- (BOOL)continueTrackingWithTouch:(UITouch *)t withEvent:(UIEvent *)e {
+    if (_sel < 0) return NO;
+    CGPoint pt = [t locationInView:self];
+    double lo = _sel > 0 ? gEqF[_sel - 1] * 1.06 : 20.0, hi = _sel < RYEQ_N - 1 ? gEqF[_sel + 1] / 1.06 : 20000.0;
+    double f = MAX(lo, MIN(hi, [self fFor:pt.x])), g = MAX(-12.0, MIN(12.0, [self gFor:pt.y]));
+    gEqF[_sel] = (float)f; gEqG[_sel] = (float)g; gEqVer++;
+    [self setNeedsDisplay]; if (self.onLive) self.onLive(_sel); return YES;
+}
+- (void)endTrackingWithTouch:(UITouch *)t withEvent:(UIEvent *)e { _sel = -1; [self setNeedsDisplay]; if (self.onEnd) self.onEnd(); }
+- (void)cancelTrackingWithEvent:(UIEvent *)e { _sel = -1; [self setNeedsDisplay]; if (self.onEnd) self.onEnd(); }
+@end
+
 @interface RYPanel : UIViewController <PHPickerViewControllerDelegate, UIDocumentPickerDelegate, UIColorPickerViewControllerDelegate>
 @property (nonatomic) NSInteger tab;
 @property (nonatomic, strong) UIStackView *stack;
@@ -2225,10 +2843,141 @@ static void RYMsgLoopSet(BOOL on) {
 @property (nonatomic, strong) NSTimer *stUI;
 @property (nonatomic) BOOL stDragging; // true while the user's finger is on the slider: stop auto-updating it so it doesn't fight the drag
 @property (nonatomic, strong) NSString *pickPurpose; // routes the shared PHPicker callback: nil/"bg" = background image, "stereo" = Stereo video
+@property (nonatomic) BOOL eqEdit;
+@property (nonatomic, weak) UIScrollView *mainScroll;
 @end
 
 @implementation RYPanel
 - (void)viewDidLoad { [super viewDidLoad]; [self rebuild]; }
+- (void)applyEditLock {
+    BOOL e = self.eqEdit && self.tab == 7; static BOOL last = NO;
+    self.mainScroll.scrollEnabled = !e; self.modalInPresentation = e;
+    UISheetPresentationController *sp = self.sheetPresentationController;
+    if (sp && e != last) { last = e;
+        sp.detents = e ? @[UISheetPresentationControllerDetent.largeDetent] : @[UISheetPresentationControllerDetent.mediumDetent, UISheetPresentationControllerDetent.largeDetent];
+        sp.prefersGrabberVisible = !e;
+        if (e) sp.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierLarge;
+    }
+}
+- (void)renderEQ {
+    __weak typeof(self) ws = self;
+    NSString *cur = CF(@"eqName", @"Flat"); if (![cur isKindOfClass:NSString.class]) cur = @"Flat";
+    NSArray<NSDictionary *> *all = RYEqAllPresets();
+    // ---- preset header: name (menu), favourite star, more (menu)
+    NSMutableArray *items = [NSMutableArray new];
+    for (NSDictionary *d in all) { NSString *n = d[@"n"]; [items addObject:[UIAction actionWithTitle:n image:nil identifier:nil handler:^(UIAction *a) { RYEqApplyDict(d); [ws rebuild]; }]]; }
+    UIButton *nameBtn = RYBtn(cur, NO, nil); nameBtn.menu = [UIMenu menuWithTitle:@"" children:items]; nameBtn.showsMenuAsPrimaryAction = YES;
+    NSMutableArray *fav = [NSMutableArray new]; { NSArray *fo = CF(@"eqFav", nil); if ([fo isKindOfClass:NSArray.class]) for (id n in fo) if ([n isKindOfClass:NSString.class]) [fav addObject:n]; }
+    BOOL isFav = [fav containsObject:cur];
+    UIButton *star = RYBtn(isFav ? @"★" : @"☆", isFav, ^{
+        NSMutableArray *f2 = [fav mutableCopy];
+        if ([f2 containsObject:cur]) [f2 removeObject:cur]; else if (f2.count < 9) [f2 addObject:cur]; else { [ws toast:T(@"المفضلة ممتلئة", @"Favorites full")]; return; }
+        CS(@"eqFav", f2); [ws rebuild];
+    });
+    NSMutableArray *more = [NSMutableArray new];
+    [more addObject:[UIAction actionWithTitle:T(@"حفظ", @"Save") image:nil identifier:nil handler:^(UIAction *a) {
+        [ws ask:T(@"اسم الوزنية", @"Preset name") ph:cur secure:NO ok:^(NSString *n) { n = [n stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]; if (!n.length) n = cur;
+            if (RYEqIsBuiltin(n)) { [ws toast:T(@"الاسم محجوز", @"Name is reserved")]; return; } RYEqSaveUser(n); [ws rebuild]; }];
+    }]];
+    if (!RYEqIsBuiltin(cur)) [more addObject:[UIAction actionWithTitle:T(@"حذف", @"Delete") image:nil identifier:nil handler:^(UIAction *a) { RYEqDeleteUser(cur); RYEqReset(); [ws rebuild]; }]];
+    [more addObject:[UIAction actionWithTitle:T(@"رجوع للافتراضي", @"Reset") image:nil identifier:nil handler:^(UIAction *a) { RYEqReset(); [ws rebuild]; }]];
+    UIButton *moreBtn = RYBtn(@"•••", NO, nil); moreBtn.menu = [UIMenu menuWithTitle:@"" children:more]; moreBtn.showsMenuAsPrimaryAction = YES;
+    [nameBtn setContentHuggingPriority:1 forAxis:UILayoutConstraintAxisHorizontal];
+    [self.stack addArrangedSubview:RYCard(@[RYHStack(@[nameBtn, star, moreBtn], 8)])];
+    // ---- favourites (9 slots)
+    NSMutableArray *slots = [NSMutableArray new];
+    for (int i = 0; i < 9; i++) {
+        NSString *n = i < (int)fav.count ? fav[i] : nil;
+        UIButton *b = RYBtn(n ? [n substringToIndex:MIN((NSUInteger)2, n.length)] : @"", n && [n isEqualToString:cur], ^{
+            if (!n) return; for (NSDictionary *d in RYEqAllPresets()) if ([d[@"n"] isEqualToString:n]) { RYEqApplyDict(d); [ws rebuild]; return; }
+        });
+        b.enabled = n != nil; [slots addObject:b];
+    }
+    UIStackView *fs = RYHStack(slots, 6); fs.distribution = UIStackViewDistributionFillEqually; fs.alignment = UIStackViewAlignmentFill;
+    [self.stack addArrangedSubview:RYCard(@[RYLabel([NSString stringWithFormat:@"%@ (%d/9)", T(@"المفضلة", @"Favorites"), (int)fav.count], 12, UIFontWeightSemibold, RY_MUTED), fs])];
+    // ---- graph: on/off + edit button
+    RYEQView *gv = [[RYEQView alloc] initWithFrame:CGRectMake(0, 0, 300, 280)]; [gv.heightAnchor constraintEqualToConstant:280].active = YES; gv.editing = self.eqEdit;
+    UILabel *st = RYLabel(@" ", 13, UIFontWeightMedium, RY_MUTED);
+    gv.onLive = ^(int b) { st.text = [NSString stringWithFormat:@"%.0f Hz    %+.1f dB    Q %.1f", gEqF[b], gEqG[b], gEqQ[b]]; };
+    gv.onEnd = ^{ RYEqSave(); };
+    UIButton *edit = RYBtn(self.eqEdit ? T(@"تم", @"Done") : T(@"تعديل", @"Edit"), self.eqEdit, ^{ ws.eqEdit = !ws.eqEdit; [ws rebuild]; });
+    [self.stack addArrangedSubview:RYCard(@[RYHStack(@[RYSw(T(@"الإيكولايزر", @"Equalizer"), gEqOn != 0, nil, ^(BOOL on) { RYEqSetOn(on); [gv setNeedsDisplay]; }), edit], 12), gv, st])];
+    [self.stack addArrangedSubview:RYCard(@[RYSl(T(@"المستوى", @"Preamp"), nil, @"dB", -12, 12, gEqPre, 1, YES, ^(float v) { gEqPre = v; gEqVer++; CS(@"eqPre", @(v)); [gv setNeedsDisplay]; })])];
+    // ---- Clearcast
+    [self.stack addArrangedSubview:RYCard(@[RYSw(@"Clearcast AI", gNcOn != 0, nil, ^(BOOL on) { gNcOn = on; CS(@"ncOn", @(on)); [ws rebuild]; }),
+        RYSl(@"Min", @"Max", nil, 0, 1, gNcAmt, 2, YES, ^(float v) { gNcAmt = v; CS(@"ncAmt", @(v)); })])];
+    // ---- Noise reduction (disabled while Clearcast is on, like Sonar)
+    BOOL nrOK = !gNcOn;
+    [self.stack addArrangedSubview:RYCard(@[RYLabel(T(@"تقليل الضوضاء", @"Noise Reduction"), 15, UIFontWeightSemibold, nrOK ? nil : RY_MUTED),
+        RYSw(T(@"الخلفية", @"Background"), gNrBgOn != 0, nil, ^(BOOL on) { gNrBgOn = on; CS(@"nrBgOn", @(on)); }),
+        RYSl(nil, nil, nil, 0, 1, gNrBg, 2, nrOK, ^(float v) { gNrBg = v; CS(@"nrBg", @(v)); }),
+        RYSw(T(@"الارتطام", @"Impact"), gNrImpOn != 0, nil, ^(BOOL on) { gNrImpOn = on; CS(@"nrImpOn", @(on)); }),
+        RYSl(nil, nil, nil, 0, 1, gNrImp, 2, nrOK, ^(float v) { gNrImp = v; CS(@"nrImp", @(v)); })])];
+    // ---- Noise gate
+    [self.stack addArrangedSubview:RYCard(@[RYSw(T(@"بوابة الضوضاء", @"Noise Gate"), gGateOn != 0, nil, ^(BOOL on) { gGateOn = on; CS(@"gateOn", @(on)); }),
+        RYSl(T(@"العتبة", @"Threshold"), nil, @"dB", -80, -20, gGateThr, 1, !gGateAuto, ^(float v) { gGateThr = v; CS(@"gateThr", @(v)); }),
+        RYSw(T(@"تلقائي", @"Auto"), gGateAuto != 0, nil, ^(BOOL on) { gGateAuto = on; CS(@"gateAuto", @(on)); [ws rebuild]; })])];
+    // ---- Compressor
+    [self.stack addArrangedSubview:RYCard(@[RYSw(T(@"الكومبريسر", @"Compressor"), gCompOn != 0, nil, ^(BOOL on) { gCompOn = on; CS(@"compOn", @(on)); }),
+        RYSl(T(@"المستوى", @"Level"), nil, nil, 0, 1, gCompLvl, 2, YES, ^(float v) { gCompLvl = v; CS(@"compLvl", @(v)); })])];
+    // ---- Sonar import: the link is taken from the clipboard, then the preset name is asked
+    [self.stack addArrangedSubview:RYBtn(T(@"استيراد", @"Import"), NO, ^{
+        UIPasteboard *pb = UIPasteboard.generalPasteboard; NSString *t = pb.string; if (!t.length && pb.URL) t = pb.URL.absoluteString;
+        if (!t.length) { [ws toast:T(@"الحافظة فاضية", @"Clipboard is empty")]; return; }
+        [ws ask:T(@"اسم الوزنية", @"Preset name") ph:T(@"اسم", @"Name") secure:NO ok:^(NSString *n) {
+            n = [n stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            [ws toast:T(@"جاري الاستيراد", @"Importing")];
+            RYEqImportLink(t, n, ^(NSString *err, NSString *name) { if (err) [ws toast:err]; else { [ws toast:name]; [ws rebuild]; } });
+        }];
+    })];
+    [self.invUI invalidate]; self.invUI = nil; self.invLabel = nil;
+}
+- (void)renderRec {
+    __weak typeof(self) ws = self;
+    UIButton *go = RYBtn(gRecOn ? T(@"إيقاف", @"Stop") : T(@"تسجيل", @"Record"), gRecOn != 0, ^{
+        if (!gRecOn) {
+            RYRecStart(^(NSString *err) { if (err) { [ws toast:err]; return; } [ws dismissViewControllerAnimated:YES completion:nil]; });
+        } else {
+            [ws toast:T(@"جاري الحفظ", @"Saving")];
+            RYRecStop(^(NSURL *u, NSString *err) {
+                if (err || !u) { if (err) [ws toast:err]; [ws rebuild]; return; }
+                [ws rebuild];
+                UIActivityViewController *av = [[UIActivityViewController alloc] initWithActivityItems:@[u] applicationActivities:nil];
+                av.popoverPresentationController.sourceView = ws.view; [ws presentViewController:av animated:YES completion:nil];
+            });
+        }
+    });
+    [self.stack addArrangedSubview:RYCard(@[go, RYSw(T(@"مايكي بالتسجيل", @"My mic in recording"), gRecMicOn != 0, nil, ^(BOOL on) { gRecMicOn = on; })])];
+    UILabel *st = RYLabel(@" ", 13, UIFontWeightMedium, RY_MUTED);
+    void (^upd)(void) = ^{
+        if (!gRecOn) { st.text = gRecHook ? T(@"جاهز", @"Ready") : T(@"جاهز (صوت الروم يُلتقط بعد دخول الروم)", @"Ready (room audio is picked up after joining a room)"); return; }
+        int sec = (int)(CACurrentMediaTime() - gRecStart);
+        st.text = [NSString stringWithFormat:@"%02d:%02d   %@ %lld   %@ %@   %@ %@", sec / 60, sec % 60, T(@"فيديو", @"Video"), gRecVidN, T(@"مايك", @"Mic"), gRecMicOn ? (gRecMicN > 0 ? @"✓" : @"✗") : @"-", T(@"أصواتهم", @"Voices"), gRecPlayN > 0 ? @"✓" : @"✗"];
+    };
+    upd(); [self.stack addArrangedSubview:RYCard(@[st])];
+    [self.invUI invalidate]; self.invLabel = nil; self.invUI = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) { upd(); }];
+    // saved recordings: tap = share / save, x = delete
+    NSString *dir = RYDir(@"rec"); NSArray *fs = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(compare:)];
+    int shown = 0;
+    for (NSString *f in [fs reverseObjectEnumerator]) {
+        if (![f.pathExtension isEqualToString:@"mp4"] || shown++ >= 12) continue;
+        NSString *path = [dir stringByAppendingPathComponent:f]; unsigned long long sz = [[[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil] fileSize];
+        UIButton *b = RYBtn([NSString stringWithFormat:@"%@   %.1f MB", [f substringWithRange:NSMakeRange(4, MIN((NSUInteger)15, f.length - 4))], sz / 1048576.0], NO, ^{
+            UIActivityViewController *av = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+            av.popoverPresentationController.sourceView = ws.view; [ws presentViewController:av animated:YES completion:nil];
+        });
+        [b setContentHuggingPriority:1 forAxis:UILayoutConstraintAxisHorizontal];
+        UIButton *x = RYBtn(@"✕", NO, ^{ [[NSFileManager defaultManager] removeItemAtPath:path error:nil]; [ws rebuild]; });
+        [self.stack addArrangedSubview:RYCard(@[RYHStack(@[b, x], 8)])];
+    }
+}
+- (void)renderCat {
+    __weak typeof(self) ws = self; BOOL on = [CF(@"cat", @YES) boolValue];
+    UIButton *b = RYBtn(T(@"القطوة", @"Cat"), on, ^{ RYCatSet(![CF(@"cat", @YES) boolValue]); [ws rebuild]; });   // purple = on, grey = off
+    [self.stack addArrangedSubview:RYCard(@[b])];
+    [self.invUI invalidate]; self.invUI = nil; self.invLabel = nil;
+}
+
 - (void)viewDidDisappear:(BOOL)a { [super viewDidDisappear:a]; [self.invUI invalidate]; self.invUI = nil; if (self.isBeingDismissed) [[RYCore shared] panelClosed]; }
 
 - (void)toast:(NSString *)s {
@@ -2259,18 +3008,18 @@ static void RYMsgLoopSet(BOOL on) {
     UIButton *close = RYBtn(T(@"إغلاق", @"Close"), NO, ^{ [ws dismissViewControllerAnimated:YES completion:nil]; });
     UIStackView *head = RYHStack(@[title, spacer, close], 8);
     UIScrollView *tabsScroll = [UIScrollView new]; tabsScroll.showsHorizontalScrollIndicator = NO;
-    NSArray *names = @[T(@"الخلفيات", @"Backgrounds"), T(@"الدعوات", @"Invites"), T(@"رسائل سريعة", @"Quick messages"), T(@"الإعدادات", @"Settings"), T(@"دخول برابط", @"Join link"), T(@"مايك", @"Mic"), T(@"ستيريو", @"Stereo")];
-    NSArray *icons = @[@"photo.fill", @"person.2.fill", @"bubble.left.and.bubble.right.fill", @"gearshape.fill", @"link", @"mic.fill", @"waveform"];
+    NSArray *names = @[T(@"الخلفيات", @"Backgrounds"), T(@"الدعوات", @"Invites"), T(@"رسائل سريعة", @"Quick messages"), T(@"الإعدادات", @"Settings"), T(@"دخول برابط", @"Join link"), T(@"مايك", @"Mic"), T(@"ستيريو", @"Stereo"), T(@"عوازل", @"Isolation"), T(@"تسجيل", @"Record"), T(@"القطوة", @"Cat")];
     // all tabs always shown, in or out of a room (tabs whose feature needs a room just say so when you tap into them there)
-    NSArray<NSNumber *> *order = @[@0, @1, @2, @5, @6, @4, @3];
-    if (self.tab < 0 || self.tab > 6) self.tab = 0;
+    NSArray *icons = @[@"photo.fill", @"person.2.fill", @"bubble.left.and.bubble.right.fill", @"gearshape.fill", @"link", @"mic.fill", @"waveform", @"slider.vertical.3", @"record.circle.fill", @"pawprint.fill"];
+    NSArray<NSNumber *> *order = @[@0, @5, @7, @8, @6, @1, @2, @9, @4, @3];
+    if (self.tab < 0 || self.tab > 9) self.tab = 0;
     NSMutableArray *tb = [NSMutableArray new];
     for (NSNumber *nn in order) { NSInteger i = nn.integerValue; [tb addObject:RYIconTab(names[i], icons[i], i == self.tab, ^{ ws.tab = i; [ws rebuild]; })]; }
     tabsScroll.hidden = NO;
     [self.invUI invalidate]; self.invUI = nil; self.invLabel = nil;
     UIStackView *tabStack = RYHStack(tb, 8); tabStack.alignment = UIStackViewAlignmentFill;
     UIScrollView *scroll = [UIScrollView new]; scroll.alwaysBounceVertical = YES; scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
-    self.stack = RYVStack(@[], 12);
+    self.stack = RYVStack(@[], 12); self.mainScroll = scroll;
 
     for (UIView *v in @[head, tabsScroll, scroll]) { v.translatesAutoresizingMaskIntoConstraints = NO; [self.view addSubview:v]; }
     [tabsScroll addSubview:tabStack]; [scroll addSubview:self.stack];
@@ -2292,8 +3041,10 @@ static void RYMsgLoopSet(BOOL on) {
         [self.stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-60],
         [self.stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-32]]];
 
+    if (self.tab != 7) self.eqEdit = NO;
+    [self applyEditLock];
     if (RYLocked()) { [self renderLocked]; return; }
-    switch (self.tab) { case 0: [self renderBG]; break; case 1: [self renderInvites]; break; case 2: [self renderMsgs]; break; case 4: [self renderJoin]; break; case 5: [self renderMic]; break; case 6: [self renderStereo]; break; default: [self renderSettings]; }
+    switch (self.tab) { case 0: [self renderBG]; break; case 1: [self renderInvites]; break; case 2: [self renderMsgs]; break; case 4: [self renderJoin]; break; case 5: [self renderMic]; break; case 6: [self renderStereo]; break; case 7: [self renderEQ]; break; case 8: [self renderRec]; break; case 9: [self renderCat]; break; default: [self renderSettings]; }
 }
 
 #pragma mark Saved deleted messages
@@ -2474,6 +3225,7 @@ static void RYMsgLoopSet(BOOL on) {
     [self.stack addArrangedSubview:RYCard(@[pos, tlab])];
     [self startStUI];
     [self.stack addArrangedSubview:RYSlider(T(@"مستوى الصوت", @"Volume"), 0, 2, gStVol, ^(float v) { gStVol = v; CS(@"stVol", @(v)); })];
+    [self.stack addArrangedSubview:RYSliderV(T(@"الصدى (كهف مسكون)", @"Echo (Haunted Cavern)"), @"", 0, 100, (float)gRevSong, NO, 0, ^(float v) { RYSetRevSong((int)lroundf(v)); })];
     NSArray *clips = CF(@"stClips", @[]);
     if (clips.count) {
         NSMutableArray *rows = [NSMutableArray arrayWithObject:RYLabel(T(@"الاختصارات المحفوظة", @"Saved shortcuts"), 16, UIFontWeightBold, nil)];
@@ -2681,11 +3433,9 @@ static NSString *RYMMSS(double s) { if (s < 0) s = 0; NSInteger t = (NSInteger)(
     [self.stack addArrangedSubview:RYSlider(T(@"مستوى المايك", @"Mic level"), 0.5, 2, gMicGain, ^(float v) { gMicGain = v; CS(@"micGain", @(v)); })];
     UISwitch *s1 = [UISwitch new]; s1.on = gMicDist != 0; s1.onTintColor = RYAccent(); __weak UISwitch *ws1 = s1;
     [s1 addAction:[UIAction actionWithHandler:^(UIAction *a) { RYMicSetDist(ws1.on); }] forControlEvents:UIControlEventValueChanged];
-    UISwitch *s2 = [UISwitch new]; s2.on = gMicRev != 0; s2.onTintColor = RYAccent(); __weak UISwitch *ws2 = s2;
-    [s2 addAction:[UIAction actionWithHandler:^(UIAction *a) { RYMicSetRev(ws2.on); }] forControlEvents:UIControlEventValueChanged];
     [self.stack addArrangedSubview:RYCard(@[RYLabel(T(@"فضي", @"Silver"), 15, UIFontWeightBold, nil),
-        RYHStack(@[RYLabel(T(@"مضخم", @"Amplifier"), 14, UIFontWeightMedium, nil), s1], 12),
-        RYHStack(@[RYLabel(T(@"صدى فضي", @"Silver echo"), 14, UIFontWeightMedium, nil), s2], 12)])];
+        RYHStack(@[RYLabel(T(@"مضخم", @"Amplifier"), 14, UIFontWeightMedium, nil), s1], 12)])];
+    [self.stack addArrangedSubview:RYSliderV(T(@"الصدى (كهف مسكون)", @"Echo (Haunted Cavern)"), @"", 0, 100, (float)gRevMic, NO, 0, ^(float v) { RYSetRevMic((int)lroundf(v)); })];
     UISwitch *s3 = [UISwitch new]; s3.on = gMonOn != 0; s3.onTintColor = RYAccent(); __weak UISwitch *ws3 = s3;
     [s3 addAction:[UIAction actionWithHandler:^(UIAction *a) { if (ws3.on) RYMonStart(); else RYMonStop(); }] forControlEvents:UIControlEventValueChanged];
     [self.stack addArrangedSubview:RYCard(@[RYHStack(@[RYLabel(T(@"اسمع صوتي", @"Hear my voice"), 15, UIFontWeightBold, nil), s3], 12)])];
@@ -2694,25 +3444,6 @@ static NSString *RYMMSS(double s) { if (s < 0) s = 0; NSInteger t = (NSInteger)(
     [self.stack addArrangedSubview:RYSliderV(T(@"التضخيم", @"Gain"), @"dB", 0, 120, [CF(@"distDb", @60) floatValue], NO, 0, ^(float v) { gDistGain = powf(10.f, v / 20.f); CS(@"distDb", @(v)); })];
     [self.stack addArrangedSubview:RYSliderV(T(@"مستوى الخروج", @"Output"), @"dB", -30, 0, [CF(@"distOutDb", @-3) floatValue], NO, 0, ^(float v) { gDistOut = powf(10.f, v / 20.f); CS(@"distOutDb", @(v)); })];
     [self.stack addArrangedSubview:RYSliderV(T(@"عتبة الكتم", @"Gate"), @"dB", -80, -30, [CF(@"distGateDb", @-55) floatValue], NO, 0, ^(float v) { gDistGate = powf(10.f, v / 20.f); CS(@"distGateDb", @(v)); })];
-    // ---- room reverb settings (every control of Dragonfly Room Reverb that matters for a mono voice)
-    UILabel *rvState = RYLabel(RYRevStateText(), 12, UIFontWeightMedium, RY_MUTED); __weak UILabel *wst = rvState;
-    void (^rvReset)(void) = ^{ for (int i = 0; i < RV_N; i++) gRv[i] = kRvDef[i]; RYRevSave(); [ws rebuild]; [ws toast:T(@"رجعت القيم الافتراضية", @"Defaults restored")]; };
-    [self.stack addArrangedSubview:RYCard(@[RYLabel(T(@"إعدادات الصدى (Dragonfly)", @"Echo settings (Dragonfly)"), 15, UIFontWeightBold, nil),
-        rvState, RYBtn(T(@"رجّع الافتراضي", @"Reset to default"), YES, rvReset)])];
-    struct { int i; const char *ar, *en, *u; float mn, mx; BOOL lg; int d; } rv[] = {
-        {RV_DRY, "الصوت الأصلي", "Dry Level", "%", 0, 100, NO, 0}, {RV_ELVL, "الانعكاسات المبكرة", "Early Level", "%", 0, 100, NO, 0},
-        {RV_ESEND, "إرسال المبكر للذيل", "Early Send", "%", 0, 100, NO, 0}, {RV_LLVL, "الذيل", "Late Level", "%", 0, 100, NO, 0},
-        {RV_SIZE, "حجم الغرفة", "Size", "m", 8, 60, NO, 0}, {RV_PRE, "التأخير الأولي", "Predelay", "ms", 0, 300, NO, 0},
-        {RV_DECAY, "مدة الصدى", "Decay", "s", 0.1f, 20, NO, 1}, {RV_DIFF, "الانتشار", "Diffuse", "%", 0, 100, NO, 0},
-        {RV_SPIN, "سرعة التذبذب", "Spin", "Hz", 0, 5, NO, 2}, {RV_WANDER, "التجوال", "Wander", "%", 0, 100, NO, 0},
-        {RV_HC, "قطع الأعلى", "High Cut", "Hz", 2000, 20000, YES, 0}, {RV_EDAMP, "كتم المبكر", "Early Damp", "Hz", 2000, 20000, YES, 0},
-        {RV_LDAMP, "كتم الذيل", "Late Damp", "Hz", 2000, 20000, YES, 0}, {RV_LC, "قطع الأدنى", "Low Cut", "Hz", 20, 1000, YES, 0},
-        {RV_LB, "تعزيز الباص", "Low Boost", "%", 0, 200, NO, 0}, {RV_BF, "تردد التعزيز", "Boost Freq", "Hz", 100, 2000, YES, 0}};
-    for (size_t q = 0; q < sizeof rv / sizeof rv[0]; q++) {
-        int ix = rv[q].i;
-        [self.stack addArrangedSubview:RYSliderV(T([NSString stringWithUTF8String:rv[q].ar], [NSString stringWithUTF8String:rv[q].en]), [NSString stringWithUTF8String:rv[q].u], rv[q].mn, rv[q].mx, gRv[ix], rv[q].lg, rv[q].d, ^(float v) { gRv[ix] = v; RYRevSave(); wst.text = RYRevStateText(); })];
-    }
-    [self.stack addArrangedSubview:RYCard(@[RYBtn(T(@"رجّع الافتراضي (الصدى)", @"Reset echo to default"), NO, rvReset)])];
     // ---- remove Rave's isolation
     UISwitch *i1 = [UISwitch new]; i1.on = gIsoSess != 0; i1.onTintColor = RYAccent(); __weak UISwitch *wi1 = i1;
     [i1 addAction:[UIAction actionWithHandler:^(UIAction *a) { gIsoSess = wi1.on; RYIsoSave(); if (gIsoSess) RYIsoApplySession(); }] forControlEvents:UIControlEventValueChanged];
@@ -3096,6 +3827,7 @@ static void RYRowDump(UIView *cell) {
         if (calls != lastCalls) { lastCalls = calls; idleTicks = 0; capturing = YES; RYNoteRoute(); }
         else if (capturing && ++idleTicks >= 2) { capturing = NO; RYAudioRecover(@"mic stopped"); }
     }
+    RYCatTick();
     [self syncBG:room];
     static int brandTick = 0; brandTick++;
     NSString *pat = ([CF(@"brandOn", @NO) boolValue] && brandTick % 5 == 1) ? CF(@"brand", RY_BRAND_TOKENS) : @""; // logo walk only every ~4s: keeps the main thread free
