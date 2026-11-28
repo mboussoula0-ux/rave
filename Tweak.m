@@ -90,6 +90,7 @@ static UIColor *RYAccent(void) {
 #define RY_CARD RYHex(@"#1A1D25")
 #define RY_CARD2 RYHex(@"#252A35")
 #define RY_MUTED RYHex(@"#8A90A0")
+#define RY_GLOW   [UIColor colorWithRed:0.49 green:0.36 blue:1.0 alpha:1.0]    // purple used for the intro glow/particles
 
 static NSString *RYHash(NSString *s) {
     NSData *d = [[@"8ubah|" stringByAppendingString:s ?: @""] dataUsingEncoding:NSUTF8StringEncoding];
@@ -749,6 +750,62 @@ static void RYBrandWalk(UIView *v, NSArray *toks) {
         if (cn) { cfg.title = cn; b.configuration = cfg; }
     }
     for (UIView *s in v.subviews) RYBrandWalk(s, toks);
+}
+
+// =========================================================================================================
+// Cinematic intro — one 8ubah splash per app launch, ported from the Discord build. Black canvas + purple
+// haze -> the mark springs in and glows -> short pulse hold -> bursts into purple particles and dissolves ->
+// fades out and the overlay window removes itself (~3.3s). Shown OVER Rave in its own alert-level window with
+// touches disabled, so it never blocks the app; auto-cleans; skipped in crash-safe mode. The wordmark uses
+// RYBrand() so it reads "8ubah" (or whatever brand name is set). Original mark, drawn in code (no artwork).
+// =========================================================================================================
+static void RYShowIntro(UIWindowScene *scene) {
+    if (!scene) return;
+    CGRect sb = scene.coordinateSpace.bounds; if (sb.size.width < 50) sb = UIScreen.mainScreen.bounds;
+    UIWindow *win = [[UIWindow alloc] initWithWindowScene:scene];
+    win.windowLevel = UIWindowLevelAlert + 100; win.userInteractionEnabled = NO; win.backgroundColor = UIColor.blackColor;
+    UIViewController *vc = [UIViewController new]; vc.view.backgroundColor = UIColor.blackColor; vc.view.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    win.rootViewController = vc; win.frame = sb; win.hidden = NO;
+    UIView *root = vc.view;
+    // radial purple haze behind the mark
+    CAGradientLayer *haze = [CAGradientLayer layer]; haze.type = kCAGradientLayerRadial; haze.frame = sb;
+    haze.colors = @[(id)[UIColor colorWithRed:0.42 green:0.25 blue:0.98 alpha:0.55].CGColor, (id)UIColor.clearColor.CGColor];
+    haze.startPoint = CGPointMake(0.5, 0.5); haze.endPoint = CGPointMake(1.0, 1.0); haze.opacity = 0;
+    [root.layer addSublayer:haze];
+    // logo column: glowing "8" tile + the 8ubah wordmark
+    UILabel *mark = RYLabel(@"8", 44, UIFontWeightHeavy, UIColor.whiteColor); mark.textAlignment = NSTextAlignmentCenter;
+    UIView *box = [UIView new]; box.backgroundColor = RYAccent(); box.layer.cornerRadius = 22; box.layer.cornerCurve = kCACornerCurveContinuous;
+    box.layer.shadowColor = RYAccent().CGColor; box.layer.shadowOpacity = 0.95; box.layer.shadowRadius = 30; box.layer.shadowOffset = CGSizeZero; box.layer.masksToBounds = NO;
+    [box addSubview:mark]; RYPin(mark, box, 0);
+    [box.widthAnchor constraintEqualToConstant:96].active = YES; [box.heightAnchor constraintEqualToConstant:96].active = YES;
+    UILabel *word = RYLabel(RYBrand(), 34, UIFontWeightHeavy, UIColor.whiteColor); word.textAlignment = NSTextAlignmentCenter;
+    UIStackView *col = RYVStack(@[box, word], 14); col.alignment = UIStackViewAlignmentCenter;
+    [root addSubview:col]; col.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[[col.centerXAnchor constraintEqualToAnchor:root.centerXAnchor], [col.centerYAnchor constraintEqualToAnchor:root.centerYAnchor]]];
+    col.alpha = 0; col.transform = CGAffineTransformMakeScale(0.7, 0.7);
+    // 1) logo springs in with the haze
+    [UIView animateWithDuration:0.7 delay:0.1 usingSpringWithDamping:0.68 initialSpringVelocity:0.6 options:UIViewAnimationOptionCurveEaseOut animations:^{ col.alpha = 1; col.transform = CGAffineTransformIdentity; } completion:nil];
+    CABasicAnimation *hz = [CABasicAnimation animationWithKeyPath:@"opacity"]; hz.fromValue = @0; hz.toValue = @1; hz.beginTime = CACurrentMediaTime() + 0.1; hz.duration = 0.7; hz.fillMode = kCAFillModeForwards; hz.removedOnCompletion = NO; [haze addAnimation:hz forKey:@"in"];
+    // 2) short glow pulse while it holds
+    CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"transform.scale"]; pulse.fromValue = @1.0; pulse.toValue = @1.06; pulse.duration = 0.6; pulse.autoreverses = YES; pulse.beginTime = CACurrentMediaTime() + 0.85; pulse.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut]; [box.layer addAnimation:pulse forKey:@"pulse"];
+    // 3) particle burst + dissolve at ~2.0s
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        CAEmitterLayer *em = [CAEmitterLayer layer];
+        em.emitterPosition = CGPointMake(CGRectGetMidX(sb), CGRectGetMidY(sb) - 40);
+        em.emitterShape = kCAEmitterLayerCircle; em.emitterMode = kCAEmitterLayerOutline; em.emitterSize = CGSizeMake(96, 96);
+        CAEmitterCell *cell = [CAEmitterCell emitterCell];
+        cell.birthRate = 1100; cell.lifetime = 1.1f; cell.velocity = 190; cell.velocityRange = 90; cell.emissionRange = (float)(2 * M_PI);
+        cell.scale = 0.06f; cell.scaleRange = 0.04f; cell.alphaSpeed = -0.95f; cell.color = RY_GLOW.CGColor;
+        UIGraphicsImageRenderer *rnd = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(10, 10)];
+        UIImage *dot = [rnd imageWithActions:^(UIGraphicsImageRendererContext *ctx) { [UIColor.whiteColor setFill]; [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(0, 0, 10, 10)] fill]; }];
+        cell.contents = (id)dot.CGImage; em.emitterCells = @[cell]; [root.layer addSublayer:em];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ em.birthRate = 0; });
+        [UIView animateWithDuration:0.8 animations:^{ col.alpha = 0; col.transform = CGAffineTransformMakeScale(1.25, 1.25); haze.opacity = 0; }];
+    });
+    // 4) remove the overlay window
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [UIView animateWithDuration:0.4 animations:^{ win.alpha = 0; } completion:^(BOOL f) { win.hidden = YES; }];
+    });
 }
 static void RYImageWalk(UIView *v, NSMutableOrderedSet *o) {
     if ([v isKindOfClass:UIImageView.class]) {
@@ -3184,4 +3241,15 @@ __attribute__((constructor)) static void RYInit(void) {
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { [[RYKeep shared] start]; }];
     }
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { [[RYCore shared] start]; }];
+    // one-time 8ubah intro splash on first foreground (needs a live scene; skipped in crash-safe mode and if turned off)
+    if (!safe && ![CF(@"introOff", @NO) boolValue]) {
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            static dispatch_once_t introOnce; dispatch_once(&introOnce, ^{
+                UIWindowScene *sc = nil;
+                for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
+                    if ([s isKindOfClass:UIWindowScene.class] && s.activationState == UISceneActivationStateForegroundActive) { sc = (UIWindowScene *)s; break; }
+                if (sc) RYShowIntro(sc);
+            });
+        }];
+    }
 }

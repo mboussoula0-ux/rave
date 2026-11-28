@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Patch an unpacked Rave.app folder: app name -> Layan, icons -> Layan icons.
+"""Patch an unpacked Rave.app folder: app name -> 8ubah, icons -> 8ubah icons.
 Usage:  python3 patch_ipa.py /path/to/Payload/Rave.app [Name]
 """
 import sys, os, shutil, plistlib
-app = sys.argv[1]; name = sys.argv[2] if len(sys.argv) > 2 else "Layan"
+app = sys.argv[1]; name = sys.argv[2] if len(sys.argv) > 2 else "8ubah"
 here = os.path.dirname(os.path.abspath(__file__)); icons = os.path.join(here, "..", "icons")
 pl = os.path.join(app, "Info.plist")
 p = plistlib.load(open(pl, "rb"))
