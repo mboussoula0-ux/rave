@@ -2412,7 +2412,7 @@ static BOOL RYIsDeletedText(NSString *raw) {
     return NO;
 }
 
-static const void *kRYOrig = &kRYOrig, *kRYMemo = &kRYMemo;
+static const void *kRYOrig = &kRYOrig, *kRYMemo = &kRYMemo, *kRYBadge = &kRYBadge;
 static UIColor *RYRedColor(void) { return [UIColor colorWithRed:1 green:0.23 blue:0.27 alpha:1]; }
 static BOOL RYIsRed(UIColor *c) {
     CGFloat r = 0, g = 0, b = 0, a = 0; if (!c || ![c getRed:&r green:&g blue:&b alpha:&a]) return NO;
@@ -2487,9 +2487,26 @@ static void RYMarkView(UIView *v) {
         UIColor *tint = [red colorWithAlphaComponent:0.18];
         if (![v.backgroundColor isEqual:tint]) v.backgroundColor = tint;
         if (v.layer.cornerRadius < 6) v.layer.cornerRadius = 6;
+        // overlay badge — a real subview ON TOP of the bubble. A bubble that draws its own text/colour from a
+        // private store (Rave.NonSelectableTextView) still can't hide a subview, which renders above its drawRect.
+        UILabel *badge = objc_getAssociatedObject(v, kRYBadge);
+        if (!badge) {
+            badge = [[UILabel alloc] init];
+            badge.text = RYAr() ? @"🗑️ محذوف" : @"🗑️ deleted";
+            badge.font = [UIFont systemFontOfSize:10 weight:UIFontWeightBold];
+            badge.textColor = UIColor.whiteColor; badge.backgroundColor = red; badge.textAlignment = NSTextAlignmentCenter;
+            badge.layer.cornerRadius = 7; badge.clipsToBounds = YES; badge.userInteractionEnabled = NO;
+            [v addSubview:badge]; objc_setAssociatedObject(v, kRYBadge, badge, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        [badge sizeToFit];
+        CGFloat bw = badge.bounds.size.width + 12, bh = badge.bounds.size.height + 4, vw = v.bounds.size.width, vh = v.bounds.size.height;
+        badge.frame = CGRectMake(MAX(0, vw - bw - 1), MAX(0, vh - bh - 1), MIN(bw, vw), bh);
+        [v bringSubviewToFront:badge];
         gRedShown++; gPainted = YES;
     } else if (orig) {
         UIColor *oc = orig[@"c"]; id oa = orig[@"a"], bg = orig[@"bg"];
+        UILabel *badge = objc_getAssociatedObject(v, kRYBadge);
+        if (badge) { [badge removeFromSuperview]; objc_setAssociatedObject(v, kRYBadge, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
         if (hasMark || [orig[@"s"] isEqualToString:base]) { // strip our marker / restore the original look
             if ([oa isKindOfClass:NSAttributedString.class]) RYSetAttr(v, oa);
             else if (isL) ((UILabel *)v).text = base; else ((UITextView *)v).text = base;
