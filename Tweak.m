@@ -1665,6 +1665,7 @@ static void RYStMonSet(BOOL on) {
 // status line shows both counters moving (mic / voices).
 static volatile int gRecOn = 0, gRecMicOn = 1;
 static volatile int gRecRKAudio = 0; // 1 once ReplayKit delivers the app's audio (room voices); then the AU playout tap stands down to avoid doubling
+static volatile int gRecAUAudio = 0; // 1 once the AUAudioUnit v3 outputProvider tap delivers (Rave's real VoIP playout) — the authoritative voices source
 #define RYREC_N (1 << 18)
 static float gRecRingM[RYREC_N], gRecRingP[RYREC_N]; static volatile unsigned gRecWM = 0, gRecRM = 0, gRecWP = 0, gRecRP = 0;
 static volatile long long gRecMicN = 0, gRecPlayN = 0, gRecVidN = 0, gRecAudN = 0, gRecHook = 0; static volatile double gRecStart = 0;
@@ -1708,7 +1709,7 @@ static OSStatus RYPlayCB(void *ref, AudioUnitRenderActionFlags *fl, const AudioT
         c->have = 1;
     }
     if (fl && (*fl & kAudioUnitRenderAction_OutputIsSilence)) return r;
-    if (!gRecRKAudio) RYRecPlayTap(&c->f, n, io);   // fallback only: once ReplayKit app audio arrives it becomes the voices source
+    if (!gRecRKAudio && !gRecAUAudio) RYRecPlayTap(&c->f, n, io);   // legacy fallback only: used only if neither the AUAudioUnit v3 tap nor ReplayKit provides the voices
     return r;
 }
 // ReplayKit's app-audio sample buffer (the room voices the app plays) -> the "voices" ring, mixed by the record timer
@@ -1722,6 +1723,40 @@ static void RYRecAppBuf(CMSampleBufferRef sb) {
         RYRecPlayTap(asbd, (UInt32)CMSampleBufferGetNumSamples(sb), abl);
     }
     if (bb) CFRelease(bb);
+}
+// Rave plays everybody's voices through WebRTC's RTCAudioDevice, which drives an AUAudioUnit (v3) and pulls the
+// mixed remote audio from its outputProvider block. That is the ONLY place the room voices actually exist in this
+// app (the legacy AudioUnitSetProperty render callback is never used, and ReplayKit does not capture VoIP output).
+// We swizzle -[AUAudioUnit setOutputProvider:] and wrap the block: after the app fills the buffer with the remote
+// audio, we copy it into the recorder's "voices" ring. v3 render buffers are deinterleaved float32.
+typedef AUAudioUnitStatus (^RYOutputProvider)(AudioUnitRenderActionFlags *, const AudioTimeStamp *, AUAudioFrameCount, NSInteger, AudioBufferList *);
+static void (*orig_setOutputProvider)(id, SEL, id);
+static void RYSetOutputProvider(id self, SEL _cmd, id provider) {
+    RYOutputProvider block = (RYOutputProvider)provider;
+    if (block && orig_setOutputProvider) {
+        RYOutputProvider wrapped = ^AUAudioUnitStatus(AudioUnitRenderActionFlags *fl, const AudioTimeStamp *ts, AUAudioFrameCount fc, NSInteger bus, AudioBufferList *io) {
+            AUAudioUnitStatus r = block(fl, ts, fc, bus, io);
+            if (r == noErr && gRecOn && io && io->mNumberBuffers && !(fl && (*fl & kAudioUnitRenderAction_OutputIsSilence))) {
+                AudioStreamBasicDescription f; memset(&f, 0, sizeof f);
+                double sr = AVAudioSession.sharedInstance.sampleRate; if (sr < 4000) sr = 48000;
+                f.mSampleRate = sr; f.mFormatID = kAudioFormatLinearPCM;
+                f.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved;
+                f.mChannelsPerFrame = io->mNumberBuffers; f.mBitsPerChannel = 32; f.mBytesPerFrame = 4; f.mFramesPerPacket = 1; f.mBytesPerPacket = 4;
+                RYRecPlayTap(&f, fc, io); gRecAUAudio = 1;
+            }
+            return r;
+        };
+        orig_setOutputProvider(self, _cmd, (id)wrapped);
+        return;
+    }
+    if (orig_setOutputProvider) orig_setOutputProvider(self, _cmd, provider);
+}
+static void RYInstallAUTap(void) {
+    static dispatch_once_t once; dispatch_once(&once, ^{
+        Class au = NSClassFromString(@"AUAudioUnit");
+        Method m = au ? class_getInstanceMethod(au, NSSelectorFromString(@"setOutputProvider:")) : NULL;
+        if (m) { orig_setOutputProvider = (void (*)(id, SEL, id))method_getImplementation(m); method_setImplementation(m, (IMP)RYSetOutputProvider); }
+    });
 }
 static OSStatus (*orig_ausetprop)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32);
 static OSStatus RYAUSetProp(AudioUnit u, AudioUnitPropertyID pid, AudioUnitScope sc, AudioUnitElement el, const void *d, UInt32 sz) {
@@ -1796,10 +1831,10 @@ static void RYRecStart(void (^done)(NSString *err)) {
     static dispatch_once_t once; dispatch_once(&once, ^{ gRecLock = [NSObject new]; });
     NSDateFormatter *df = [NSDateFormatter new]; df.dateFormat = @"yyyyMMdd-HHmmss";
     @synchronized (gRecLock) { gRecURL = [NSURL fileURLWithPath:[RYDir(@"rec") stringByAppendingPathComponent:[NSString stringWithFormat:@"rec-%@.mp4", [df stringFromDate:NSDate.date]]]]; gRecWriter = nil; gRecVIn = nil; gRecAIn = nil; }
-    gRecMicN = gRecPlayN = gRecVidN = gRecAudN = 0; gRecRKAudio = 0; gRecStart = CACurrentMediaTime(); gRecOn = 1;
+    gRecMicN = gRecPlayN = gRecVidN = gRecAudN = 0; gRecRKAudio = 0; gRecAUAudio = 0; gRecStart = CACurrentMediaTime(); gRecOn = 1;
     void (^handler)(CMSampleBufferRef, NSInteger, NSError *) = ^(CMSampleBufferRef sb, NSInteger type, NSError *err) {
         if (!gRecOn || !sb || !CMSampleBufferDataIsReady(sb)) return;
-        if (type == 2) { gRecRKAudio = 1; RYRecAppBuf(sb); return; }   // 2 = app audio = the room voices the app plays (the reliable source)
+        if (type == 2) { if (!gRecAUAudio) { gRecRKAudio = 1; RYRecAppBuf(sb); } return; }   // 2 = app audio; used only if the AUAudioUnit v3 tap isn't the source
         if (type != 1) return;                                          // 3 = raw device mic (ignored; we record the mic AFTER effects via RYRecMic)
         @synchronized (gRecLock) {
             if (!gRecWriter) RYRecSetup(sb);
@@ -2458,7 +2493,7 @@ static void RYInstallRebind(void) {
     _dyld_register_func_for_add_image(RYRebindImage); // calls back for every loaded image now and for later ones
 }
 static void RYInstallMic(void) {
-    RYMicLoad(); RYInstallRebind(); RYInstallTapHook(); RYInstallRB(); RYInstallIso(); RYIsoApplySession();
+    RYMicLoad(); RYInstallRebind(); RYInstallTapHook(); RYInstallRB(); RYInstallIso(); RYInstallAUTap(); RYIsoApplySession();
     for (NSNumber *sec in @[@2, @6, @15]) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ RYInstallRB(); }); // AU classes may load late
 }
 static void RYInstallAntiDelete(void) {
