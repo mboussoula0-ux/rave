@@ -174,6 +174,23 @@ static UIButton *RYBtn(NSString *t, BOOL filled, void (^act)(void)) {
     b.semanticContentAttribute = RYSem();
     return b;
 }
+// icon-over-label pill tab (ported from the Discord build): selected = filled accent pill with glow, else muted
+static UIButton *RYIconTab(NSString *name, NSString *sym, BOOL sel, void (^act)(void)) {
+    UIButtonConfiguration *c = [UIButtonConfiguration filledButtonConfiguration];
+    c.title = name; c.image = [UIImage systemImageNamed:sym];
+    c.imagePlacement = NSDirectionalRectEdgeTop; c.imagePadding = 5;
+    c.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
+    c.cornerStyle = UIButtonConfigurationCornerStyleLarge;
+    c.baseBackgroundColor = sel ? RYAccent() : UIColor.clearColor;
+    c.baseForegroundColor = sel ? UIColor.whiteColor : RY_MUTED;
+    c.contentInsets = NSDirectionalEdgeInsetsMake(8, 14, 8, 14);
+    c.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *a) {
+        NSMutableDictionary *m = [a mutableCopy]; m[NSFontAttributeName] = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]; return m; };
+    UIButton *b = [UIButton buttonWithConfiguration:c primaryAction:[UIAction actionWithHandler:^(UIAction *a) { if (act) act(); }]];
+    if (sel) { b.layer.shadowColor = RYAccent().CGColor; b.layer.shadowOpacity = 0.5; b.layer.shadowRadius = 10; b.layer.shadowOffset = CGSizeMake(0, 3); b.layer.masksToBounds = NO; }
+    b.semanticContentAttribute = RYSem();
+    return b;
+}
 static UIStackView *RYVStack(NSArray *v, CGFloat sp) {
     UIStackView *s = [[UIStackView alloc] initWithArrangedSubviews:v]; s.axis = UILayoutConstraintAxisVertical; s.spacing = sp;
     s.semanticContentAttribute = RYSem(); return s;
@@ -2243,11 +2260,12 @@ static void RYMsgLoopSet(BOOL on) {
     UIStackView *head = RYHStack(@[title, spacer, close], 8);
     UIScrollView *tabsScroll = [UIScrollView new]; tabsScroll.showsHorizontalScrollIndicator = NO;
     NSArray *names = @[T(@"الخلفيات", @"Backgrounds"), T(@"الدعوات", @"Invites"), T(@"رسائل سريعة", @"Quick messages"), T(@"الإعدادات", @"Settings"), T(@"دخول برابط", @"Join link"), T(@"مايك", @"Mic"), T(@"ستيريو", @"Stereo")];
+    NSArray *icons = @[@"photo.fill", @"person.2.fill", @"bubble.left.and.bubble.right.fill", @"gearshape.fill", @"link", @"mic.fill", @"waveform"];
     // all tabs always shown, in or out of a room (tabs whose feature needs a room just say so when you tap into them there)
     NSArray<NSNumber *> *order = @[@0, @1, @2, @5, @6, @4, @3];
     if (self.tab < 0 || self.tab > 6) self.tab = 0;
     NSMutableArray *tb = [NSMutableArray new];
-    for (NSNumber *nn in order) { NSInteger i = nn.integerValue; [tb addObject:RYBtn(names[i], i == self.tab, ^{ ws.tab = i; [ws rebuild]; })]; }
+    for (NSNumber *nn in order) { NSInteger i = nn.integerValue; [tb addObject:RYIconTab(names[i], icons[i], i == self.tab, ^{ ws.tab = i; [ws rebuild]; })]; }
     tabsScroll.hidden = NO;
     [self.invUI invalidate]; self.invUI = nil; self.invLabel = nil;
     UIStackView *tabStack = RYHStack(tb, 8); tabStack.alignment = UIStackViewAlignmentFill;
@@ -2263,7 +2281,7 @@ static void RYMsgLoopSet(BOOL on) {
         [head.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:16], [head.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-16],
         [tabsScroll.topAnchor constraintEqualToAnchor:head.bottomAnchor constant:12],
         [tabsScroll.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor], [tabsScroll.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor],
-        [tabsScroll.heightAnchor constraintEqualToConstant:40],
+        [tabsScroll.heightAnchor constraintEqualToConstant:58],
         [tabStack.topAnchor constraintEqualToAnchor:tabsScroll.contentLayoutGuide.topAnchor], [tabStack.bottomAnchor constraintEqualToAnchor:tabsScroll.contentLayoutGuide.bottomAnchor],
         [tabStack.leadingAnchor constraintEqualToAnchor:tabsScroll.contentLayoutGuide.leadingAnchor constant:16], [tabStack.trailingAnchor constraintEqualToAnchor:tabsScroll.contentLayoutGuide.trailingAnchor constant:-16],
         [tabStack.heightAnchor constraintEqualToAnchor:tabsScroll.frameLayoutGuide.heightAnchor],
