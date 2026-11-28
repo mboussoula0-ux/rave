@@ -2462,8 +2462,11 @@ static void RYMarkView(UIView *v) {
                 [m addAttribute:NSStrikethroughStyleAttributeName value:@(NSUnderlineStyleSingle) range:all];
                 [m addAttribute:NSStrikethroughColorAttributeName value:red range:all];
                 RYSetAttr(v, m);
-            } else RYSetColor(v, red);
+            }
         }
+        // custom chat labels (e.g. SharedModule.RaveShadowedLabel) draw their text with .textColor and ignore the
+        // attributedText foreground, so always set textColor too — this is what actually turns the visible text red.
+        RYSetColor(v, red);
         // marker 2: a red tint behind the text (visible even if the text drawing ignores colours)
         UIColor *tint = [red colorWithAlphaComponent:0.22];
         if (![v.backgroundColor isEqual:tint]) v.backgroundColor = tint;
@@ -2471,6 +2474,7 @@ static void RYMarkView(UIView *v) {
         gRedShown++; gPainted = YES;
     } else if (orig) {
         UIColor *oc = orig[@"c"]; id oa = orig[@"a"], bg = orig[@"bg"];
+        RYSetColor(v, oc ?: UIColor.whiteColor);          // undo the textColor we forced red
         if ([orig[@"s"] isEqualToString:raw]) {          // same text: put the look back (switch turned off, list cleared)
             if ([oa isKindOfClass:NSAttributedString.class]) RYSetAttr(v, oa); else RYSetColor(v, oc);
         } else {                                          // the app reused this view for another message: take our marks off
@@ -2485,8 +2489,28 @@ static void RYMarkView(UIView *v) {
         objc_setAssociatedObject(v, kRYOrig, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 }
+// Rave re-renders chat labels continuously, reverting a once-per-0.8s paint before it is seen. So we also hook
+// the label text setters: the instant Rave sets a label's text/attributedText, we re-check and re-apply red if it
+// is a deleted message. This makes the mark stick immediately and survive every redraw. Guarded against recursion.
+static void (*orig_lblSetText)(id, SEL, id);
+static void RYLblSetText(id self, SEL _cmd, id t) {
+    if (orig_lblSetText) orig_lblSetText(self, _cmd, t);
+    static __thread int busy; if (busy || !gMarkRed || !gDelList.count) return; busy = 1; @try { RYMarkView((UIView *)self); } @catch (__unused id e) {} busy = 0;
+}
+static void (*orig_lblSetAttr)(id, SEL, id);
+static void RYLblSetAttr(id self, SEL _cmd, id a) {
+    if (orig_lblSetAttr) orig_lblSetAttr(self, _cmd, a);
+    static __thread int busy; if (busy || !gMarkRed || !gDelList.count) return; busy = 1; @try { RYMarkView((UIView *)self); } @catch (__unused id e) {} busy = 0;
+}
+static void RYInstallLabelHook(void) {
+    static dispatch_once_t once; dispatch_once(&once, ^{
+        Class c = UILabel.class; Method m;
+        if ((m = class_getInstanceMethod(c, @selector(setText:)))) { orig_lblSetText = (void (*)(id, SEL, id))method_getImplementation(m); method_setImplementation(m, (IMP)RYLblSetText); }
+        if ((m = class_getInstanceMethod(c, @selector(setAttributedText:)))) { orig_lblSetAttr = (void (*)(id, SEL, id))method_getImplementation(m); method_setImplementation(m, (IMP)RYLblSetAttr); }
+    });
+}
 static void RYStartRedTimer(void) {
-    RYLoadDeleted(); gMarkRed = [CF(@"markRed", @YES) boolValue];
+    RYLoadDeleted(); gMarkRed = [CF(@"markRed", @YES) boolValue]; RYInstallLabelHook();
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSTimer scheduledTimerWithTimeInterval:0.8 repeats:YES block:^(NSTimer *t) {
             if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
