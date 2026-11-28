@@ -2360,8 +2360,6 @@ static BOOL gMarkRed = YES, gPainted = NO;
 static int gRedShown = 0, gRedSeen = 0, gRedTotal = 0;   // per last scan / per last scan / ever
 static volatile int gDelVer = 0;
 static NSMutableArray<NSString *> *gScreenSample;
-static NSMutableArray<NSString *> *gDelHitClasses; // persistent: classes of views whose text matched a deleted message (so the diag shows the in-conversation bubble class even after leaving it)
-static NSMutableArray<NSString *> *gSeenLabelClasses; // persistent: every custom-label class seen with text (reveals the DM bubble class even if matching fails)
 static NSString *RYDelFile(void) { return [RYDir(@"data") stringByAppendingPathComponent:@"deleted.json"]; }
 // same text, ignoring invisible characters, attachment placeholders and different whitespace
 static NSString *RYNorm(NSString *s) {
@@ -2390,7 +2388,7 @@ static BOOL RYAddDeletedInternal(NSString *raw) {
     return added;
 }
 static void RYLoadDeleted(void) {
-    gDelList = [NSMutableArray new]; gDelNormList = [NSMutableArray new]; gDelNorm = [NSMutableSet new]; gScreenSample = [NSMutableArray new]; gDelHitClasses = [NSMutableArray new]; gSeenLabelClasses = [NSMutableArray new];
+    gDelList = [NSMutableArray new]; gDelNormList = [NSMutableArray new]; gDelNorm = [NSMutableSet new]; gScreenSample = [NSMutableArray new];
     NSData *j = [NSData dataWithContentsOfFile:RYDelFile()]; NSArray *a = j ? [NSJSONSerialization JSONObjectWithData:j options:0 error:nil] : nil;
     if ([a isKindOfClass:NSArray.class]) for (id x in a) if ([x isKindOfClass:NSString.class]) RYAddDeletedInternal(x);
 }
@@ -2440,8 +2438,6 @@ static void RYMarkView(UIView *v) {
     // subclass, but not in a plain UILabel/UITextView — this targets message bubbles and excludes UI numbers.
     BOOL customLabel = (isL || isT) && ![vcls isEqualToString:@"UILabel"] && ![vcls isEqualToString:@"UITextView"] && ![vcls isEqualToString:@"UITextFieldLabel"];
     BOOL chatView = [vcls containsString:@"NonSelectable"] || customLabel;
-    if (gSeenLabelClasses && customLabel && v.window) { NSString *rec = [NSString stringWithFormat:@"%@ [%@]", vcls, RYClip((isL ? ((UILabel *)v).text : ((UITextView *)v).text) ?: @"", 14)];
-        if (![gSeenLabelClasses containsObject:rec]) { if (gSeenLabelClasses.count >= 24) [gSeenLabelClasses removeObjectAtIndex:0]; [gSeenLabelClasses addObject:rec]; } }
     NSDictionary *orig = objc_getAssociatedObject(v, kRYOrig);
     BOOL del = NO;
     if (gMarkRed && raw.length >= 1 && (chatView || raw.length >= 6)) {
@@ -2452,7 +2448,7 @@ static void RYMarkView(UIView *v) {
     if (v.window && !v.hidden && raw.length >= 1) { // what the scan saw, for the diagnostic report
         gRedSeen++;
         if (gScreenSample.count >= 10) [gScreenSample removeObjectAtIndex:0];
-        [gScreenSample addObject:[NSString stringWithFormat:@"%@%@ <%@|%@>", del ? @"*" : @"", RYClip(raw, 24), NSStringFromClass(v.class), chatView ? @"chat" : @"other"]];
+        [gScreenSample addObject:[NSString stringWithFormat:@"%@%@<%@>", del ? @"*" : @"", RYClip(raw, 24), chatView ? @"chat" : @"other"]];
     }
     UIColor *red = RYRedColor();
     if (del) {
@@ -2477,10 +2473,6 @@ static void RYMarkView(UIView *v) {
         // custom chat labels (e.g. SharedModule.RaveShadowedLabel) draw their text with .textColor and ignore the
         // attributedText foreground, so always set textColor too — this is what actually turns the visible text red.
         RYSetColor(v, red);
-        if (gDelHitClasses) { // record the class (+ whether the color actually took) so the diag reveals the in-conversation bubble type
-            NSString *rec = [NSString stringWithFormat:@"%@ red=%d sel=%d", NSStringFromClass(v.class), RYIsRed(RYEffColor(v)), (int)([v isKindOfClass:UITextView.class] ? ((UITextView *)v).isSelectable : 0)];
-            if (![gDelHitClasses containsObject:rec]) { if (gDelHitClasses.count >= 12) [gDelHitClasses removeObjectAtIndex:0]; [gDelHitClasses addObject:rec]; }
-        }
         // marker 2: a red tint behind the text (visible even if the text drawing ignores colours)
         UIColor *tint = [red colorWithAlphaComponent:0.22];
         if (![v.backgroundColor isEqual:tint]) v.backgroundColor = tint;
@@ -2535,27 +2527,6 @@ static void RYStartRedTimer(void) {
     });
 }
 static void RYSetMarkRed(BOOL on) { gMarkRed = on; CS(@"markRed", @(on)); gDelVer++; }
-// TEMPORARY focused diagnostic for the "deleted messages not turning red" bug: shows whether capture works
-// (stored count + last captured) and what on-screen text views look like (class + text + whether matched *).
-static NSString *RYDelDiag(void) {
-    NSMutableString *o = [NSMutableString stringWithString:@"=== 8ubah delete diag ===\n"];
-    [o appendFormat:@"anti-delete %@ | mark-red %@ | stored deleted: %lu | last scan: seen %d, matched %d, painted-ever %d\n",
-        gAntiDel ? @"on" : @"off", gMarkRed ? @"on" : @"off", (unsigned long)gDelList.count, gRedSeen, gRedShown, gRedTotal];
-    NSArray *dl; @synchronized(gDelList) { dl = [gDelList copy]; }
-    [o appendString:@"-- last captured deleted texts --\n"];
-    if (!dl.count) [o appendString:@"  (none captured)\n"];
-    for (NSUInteger i = dl.count > 6 ? dl.count - 6 : 0; i < dl.count; i++) [o appendFormat:@"  %@\n", RYClip(dl[i], 48)];
-    [o appendString:@"-- classes of deleted labels hit (persists across screens) --\n"];
-    if (!gDelHitClasses.count) [o appendString:@"  (none hit yet — scroll the deleted message into view)\n"];
-    for (NSString *s in gDelHitClasses) [o appendFormat:@"  %@\n", s];
-    [o appendString:@"-- custom label classes seen (open the DM first) --\n"];
-    if (!gSeenLabelClasses.count) [o appendString:@"  (none)\n"];
-    for (NSString *s in gSeenLabelClasses) [o appendFormat:@"  %@\n", s];
-    [o appendString:@"-- on-screen text views (last scan; * = matched) --\n"];
-    if (!gScreenSample.count) [o appendString:@"  (no text views seen — open a room/chat first)\n"];
-    for (NSString *s in gScreenSample) [o appendFormat:@"  %@\n", s];
-    return o;
-}
 static void RYInstallRebind(void) {
     static BOOL once; if (once) return; once = YES;
     _dyld_register_func_for_add_image(RYRebindImage); // calls back for every loaded image now and for later ones
@@ -3610,7 +3581,6 @@ static NSString *RYMMSS(double s) { if (s < 0) s = 0; NSInteger t = (NSInteger)(
         RYHStack(@[RYBtn(T(@"تصدير (نسخ)", @"Export (copy)"), NO, ^{ [ws exportCfg]; }), RYBtn(T(@"استيراد (من الحافظة)", @"Import (clipboard)"), NO, ^{ [ws importCfg]; })], 8)])];
 
     [self.stack addArrangedSubview:RYCard(@[RYLabel(T(@"متقدم (للضبط)", @"Advanced (tuning)"), 15, UIFontWeightBold, nil),
-        RYBtn(T(@"نسخ تشخيص الحذف (مؤقت)", @"Copy delete diag (temp)"), NO, ^{ UIPasteboard.generalPasteboard.string = RYDelDiag(); [ws toast:T(@"اننسخ — أرسله لرَيان", @"Copied — send it")]; }),
         RYBtn([NSString stringWithFormat:T(@"اسم العلامة: %@", @"Brand name: %@"), RYBrand()], NO, ^{
             [ws ask:T(@"الاسم اللي يظهر بدل rave", @"Name shown instead of rave") ph:@"8ubah" secure:NO ok:^(NSString *x) { CS(@"brandName", x.length ? x : nil); CS(@"brandOn", @(x.length > 0)); [ws rebuild]; }];
         }),
