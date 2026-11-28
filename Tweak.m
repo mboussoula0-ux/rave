@@ -2432,7 +2432,11 @@ static void RYMarkView(UIView *v) {
     if (!isL && !isT) return;
     if (isT && (((UITextView *)v).isEditable || v.isFirstResponder)) return; // never the box you type in
     NSString *raw = (isL ? ((UILabel *)v).text : ((UITextView *)v).text) ?: @"";
-    BOOL chatView = [NSStringFromClass(v.class) containsString:@"NonSelectable"]; // chat bubbles; short texts are only trusted there
+    NSString *vcls = NSStringFromClass(v.class);
+    // chat bubbles where short texts are also trusted: iOS "NonSelectable" labels AND Rave's own message labels
+    // (RaveShadowedLabel = list/bubble text, CopyableLabel = selectable message text). Without this, short deleted
+    // messages ("خاخا", "هلا") never match because the short-text guard below only trusts these classes.
+    BOOL chatView = [vcls containsString:@"NonSelectable"] || [vcls containsString:@"RaveShadowedLabel"] || [vcls containsString:@"CopyableLabel"];
     NSDictionary *orig = objc_getAssociatedObject(v, kRYOrig);
     BOOL del = NO;
     if (gMarkRed && raw.length >= 1 && (chatView || raw.length >= 6)) {
