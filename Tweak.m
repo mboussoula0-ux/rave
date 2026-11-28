@@ -1666,6 +1666,7 @@ static void RYStMonSet(BOOL on) {
 static volatile int gRecOn = 0, gRecMicOn = 1;
 static volatile int gRecRKAudio = 0; // 1 once ReplayKit delivers the app's audio (room voices); then the AU playout tap stands down to avoid doubling
 static volatile int gRecAUAudio = 0; // 1 once the AUAudioUnit v3 outputProvider tap delivers (Rave's real VoIP playout) — the authoritative voices source
+static volatile int gRecRenderTap = 0; // 1 once the bus-0 (output) AudioUnitRender tap provides the voices
 #define RYREC_N (1 << 18)
 static float gRecRingM[RYREC_N], gRecRingP[RYREC_N]; static volatile unsigned gRecWM = 0, gRecRM = 0, gRecWP = 0, gRecRP = 0;
 static volatile long long gRecMicN = 0, gRecPlayN = 0, gRecVidN = 0, gRecAudN = 0, gRecHook = 0; static volatile double gRecStart = 0;
@@ -1709,7 +1710,7 @@ static OSStatus RYPlayCB(void *ref, AudioUnitRenderActionFlags *fl, const AudioT
         c->have = 1;
     }
     if (fl && (*fl & kAudioUnitRenderAction_OutputIsSilence)) return r;
-    if (!gRecRKAudio && !gRecAUAudio) RYRecPlayTap(&c->f, n, io);   // legacy fallback only: used only if neither the AUAudioUnit v3 tap nor ReplayKit provides the voices
+    if (!gRecRKAudio && !gRecAUAudio && !gRecRenderTap) RYRecPlayTap(&c->f, n, io);   // legacy fallback only
     return r;
 }
 // ReplayKit's app-audio sample buffer (the room voices the app plays) -> the "voices" ring, mixed by the record timer
@@ -1831,10 +1832,10 @@ static void RYRecStart(void (^done)(NSString *err)) {
     static dispatch_once_t once; dispatch_once(&once, ^{ gRecLock = [NSObject new]; });
     NSDateFormatter *df = [NSDateFormatter new]; df.dateFormat = @"yyyyMMdd-HHmmss";
     @synchronized (gRecLock) { gRecURL = [NSURL fileURLWithPath:[RYDir(@"rec") stringByAppendingPathComponent:[NSString stringWithFormat:@"rec-%@.mp4", [df stringFromDate:NSDate.date]]]]; gRecWriter = nil; gRecVIn = nil; gRecAIn = nil; }
-    gRecMicN = gRecPlayN = gRecVidN = gRecAudN = 0; gRecRKAudio = 0; gRecAUAudio = 0; gRecStart = CACurrentMediaTime(); gRecOn = 1;
+    gRecMicN = gRecPlayN = gRecVidN = gRecAudN = 0; gRecRKAudio = 0; gRecAUAudio = 0; gRecRenderTap = 0; gRecStart = CACurrentMediaTime(); gRecOn = 1;
     void (^handler)(CMSampleBufferRef, NSInteger, NSError *) = ^(CMSampleBufferRef sb, NSInteger type, NSError *err) {
         if (!gRecOn || !sb || !CMSampleBufferDataIsReady(sb)) return;
-        if (type == 2) { if (!gRecAUAudio) { gRecRKAudio = 1; RYRecAppBuf(sb); } return; }   // 2 = app audio; used only if the AUAudioUnit v3 tap isn't the source
+        if (type == 2) { if (!gRecAUAudio && !gRecRenderTap) { gRecRKAudio = 1; RYRecAppBuf(sb); } return; }   // 2 = app audio; only if no direct AU tap is the source
         if (type != 1) return;                                          // 3 = raw device mic (ignored; we record the mic AFTER effects via RYRecMic)
         @synchronized (gRecLock) {
             if (!gRecWriter) RYRecSetup(sb);
@@ -1937,7 +1938,15 @@ static void RYMicProcessASBD(const AudioStreamBasicDescription *f, UInt32 n, Aud
 static OSStatus (*orig_aurender)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *);
 static OSStatus RYAURender(AudioUnit u, AudioUnitRenderActionFlags *fl, const AudioTimeStamp *ts, UInt32 bus, UInt32 n, AudioBufferList *io) {
     OSStatus r = orig_aurender ? orig_aurender(u, fl, ts, bus, n, io) : -50;
-    if (r != noErr || bus != 1 || !io) return r;
+    if (r != noErr || !io) return r;
+    // Playout tap for the recorder: for Rave's AUAudioUnit-v3 VoIP device, the output element (bus 0) is
+    // rendered through AudioUnitRender and `io` then holds the mixed remote audio = everybody's voices.
+    if (bus == 0 && gRecOn && !gRecAUAudio && !(fl && (*fl & kAudioUnitRenderAction_OutputIsSilence))) {
+        static AudioUnit lastO; static AudioStreamBasicDescription of; static BOOL ook;
+        if (u != lastO) { lastO = u; UInt32 sz = sizeof of; memset(&of, 0, sizeof of); ook = AudioUnitGetProperty(u, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &of, &sz) == noErr && of.mSampleRate > 0; }
+        if (ook) { RYRecPlayTap(&of, n, io); gRecRenderTap = 1; }
+    }
+    if (bus != 1) return r;
     gMicCallsA++;
     if (!RY_FX_ON && !gMonOn && !gRecOn) return r;
     static AudioUnit lastU; static AudioStreamBasicDescription f; static BOOL ok;
