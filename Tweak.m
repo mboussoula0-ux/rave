@@ -2952,7 +2952,9 @@ static double RYEqBandDb(int type, float fc, float g, float q, double f) {
     void (^upd)(void) = ^{
         if (!gRecOn) { st.text = gRecHook ? T(@"جاهز", @"Ready") : T(@"جاهز (صوت الروم يُلتقط بعد دخول الروم)", @"Ready (room audio is picked up after joining a room)"); return; }
         int sec = (int)(CACurrentMediaTime() - gRecStart);
-        st.text = [NSString stringWithFormat:@"%02d:%02d   %@ %lld   %@ %@   %@ %@", sec / 60, sec % 60, T(@"فيديو", @"Video"), gRecVidN, T(@"مايك", @"Mic"), gRecMicOn ? (gRecMicN > 0 ? @"✓" : @"✗") : @"-", T(@"أصواتهم", @"Voices"), gRecPlayN > 0 ? @"✓" : @"✗"];
+        NSString *micS = gRecMicOn ? [NSString stringWithFormat:@"%@%lldk", gRecMicN > 0 ? @"✓ " : @"✗ ", gRecMicN / 1000] : @"-";
+        NSString *voxS = [NSString stringWithFormat:@"%@%lldk", gRecPlayN > 0 ? @"✓ " : @"✗ ", gRecPlayN / 1000];
+        st.text = [NSString stringWithFormat:@"%02d:%02d   %@ %lld   %@ %@   %@ %@", sec / 60, sec % 60, T(@"فيديو", @"Video"), gRecVidN, T(@"مايك", @"Mic"), micS, T(@"أصواتهم", @"Voices"), voxS];
     };
     upd(); [self.stack addArrangedSubview:RYCard(@[st])];
     [self.invUI invalidate]; self.invLabel = nil; self.invUI = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) { upd(); }];
