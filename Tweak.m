@@ -2361,6 +2361,7 @@ static int gRedShown = 0, gRedSeen = 0, gRedTotal = 0;   // per last scan / per 
 static volatile int gDelVer = 0;
 static NSMutableArray<NSString *> *gScreenSample;
 static NSMutableArray<NSString *> *gDelHitClasses; // persistent: classes of views whose text matched a deleted message (so the diag shows the in-conversation bubble class even after leaving it)
+static NSMutableArray<NSString *> *gSeenLabelClasses; // persistent: every custom-label class seen with text (reveals the DM bubble class even if matching fails)
 static NSString *RYDelFile(void) { return [RYDir(@"data") stringByAppendingPathComponent:@"deleted.json"]; }
 // same text, ignoring invisible characters, attachment placeholders and different whitespace
 static NSString *RYNorm(NSString *s) {
@@ -2389,7 +2390,7 @@ static BOOL RYAddDeletedInternal(NSString *raw) {
     return added;
 }
 static void RYLoadDeleted(void) {
-    gDelList = [NSMutableArray new]; gDelNormList = [NSMutableArray new]; gDelNorm = [NSMutableSet new]; gScreenSample = [NSMutableArray new]; gDelHitClasses = [NSMutableArray new];
+    gDelList = [NSMutableArray new]; gDelNormList = [NSMutableArray new]; gDelNorm = [NSMutableSet new]; gScreenSample = [NSMutableArray new]; gDelHitClasses = [NSMutableArray new]; gSeenLabelClasses = [NSMutableArray new];
     NSData *j = [NSData dataWithContentsOfFile:RYDelFile()]; NSArray *a = j ? [NSJSONSerialization JSONObjectWithData:j options:0 error:nil] : nil;
     if ([a isKindOfClass:NSArray.class]) for (id x in a) if ([x isKindOfClass:NSString.class]) RYAddDeletedInternal(x);
 }
@@ -2433,10 +2434,14 @@ static void RYMarkView(UIView *v) {
     if (isT && (((UITextView *)v).isEditable || v.isFirstResponder)) return; // never the box you type in
     NSString *raw = (isL ? ((UILabel *)v).text : ((UITextView *)v).text) ?: @"";
     NSString *vcls = NSStringFromClass(v.class);
-    // chat bubbles where short texts are also trusted: iOS "NonSelectable" labels AND Rave's own message labels
-    // (RaveShadowedLabel = list/bubble text, CopyableLabel = selectable message text). Without this, short deleted
-    // messages ("خاخا", "هلا") never match because the short-text guard below only trusts these classes.
-    BOOL chatView = [vcls containsString:@"NonSelectable"] || [vcls containsString:@"RaveShadowedLabel"] || [vcls containsString:@"CopyableLabel"];
+    // chat bubbles where short texts are also trusted. Rave renders every message through a CUSTOM label subclass
+    // (RaveShadowedLabel, CopyableLabel, CaptionLabel, AnimatedAttachmentLabel, MessageLabel…) inside MessageView,
+    // while plain UI chrome (times, counts) is a plain UILabel. So trust short text in ANY custom label/textview
+    // subclass, but not in a plain UILabel/UITextView — this targets message bubbles and excludes UI numbers.
+    BOOL customLabel = (isL || isT) && ![vcls isEqualToString:@"UILabel"] && ![vcls isEqualToString:@"UITextView"] && ![vcls isEqualToString:@"UITextFieldLabel"];
+    BOOL chatView = [vcls containsString:@"NonSelectable"] || customLabel;
+    if (gSeenLabelClasses && customLabel && v.window) { NSString *rec = [NSString stringWithFormat:@"%@ [%@]", vcls, RYClip((isL ? ((UILabel *)v).text : ((UITextView *)v).text) ?: @"", 14)];
+        if (![gSeenLabelClasses containsObject:rec]) { if (gSeenLabelClasses.count >= 24) [gSeenLabelClasses removeObjectAtIndex:0]; [gSeenLabelClasses addObject:rec]; } }
     NSDictionary *orig = objc_getAssociatedObject(v, kRYOrig);
     BOOL del = NO;
     if (gMarkRed && raw.length >= 1 && (chatView || raw.length >= 6)) {
@@ -2543,6 +2548,9 @@ static NSString *RYDelDiag(void) {
     [o appendString:@"-- classes of deleted labels hit (persists across screens) --\n"];
     if (!gDelHitClasses.count) [o appendString:@"  (none hit yet — scroll the deleted message into view)\n"];
     for (NSString *s in gDelHitClasses) [o appendFormat:@"  %@\n", s];
+    [o appendString:@"-- custom label classes seen (open the DM first) --\n"];
+    if (!gSeenLabelClasses.count) [o appendString:@"  (none)\n"];
+    for (NSString *s in gSeenLabelClasses) [o appendFormat:@"  %@\n", s];
     [o appendString:@"-- on-screen text views (last scan; * = matched) --\n"];
     if (!gScreenSample.count) [o appendString:@"  (no text views seen — open a room/chat first)\n"];
     for (NSString *s in gScreenSample) [o appendFormat:@"  %@\n", s];
